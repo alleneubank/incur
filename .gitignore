@@ -6,3 +6,7 @@ tasks
 *.tsbuildinfo
 target
 *.profraw
+.npmrc
+.agents
+.continue
+CONTEXT.md
