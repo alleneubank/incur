@@ -1291,19 +1291,10 @@ async function serveImpl(
           | ReadonlyArray<{ name: string; content: string }>
           | undefined
         if (inlineForHash?.length) {
-          // Prefer the cwd that was persisted at the last sync — the write
-          // side could have anchored to `process.cwd()` (for `skills add
-          // --no-global`) or `resolvePackageRoot()` (default global mode),
-          // and the read side has no other way to tell which mode the user
-          // picked. Fall back to the default resolver if no metadata exists
-          // (first run, or hash file cleared).
-          const cwd =
-            SyncSkills.readIncludeCwd(name) ??
-            SyncSkills.resolveIncludeCwd({ cwd: options.sync?.cwd })
           const includeShadowed = await SyncSkills.expandIncludeNames(
             name,
             options.sync?.include,
-            cwd,
+            SyncSkills.resolveIncludeRoot({ root: options.sync?.cwd }),
           )
           const shadowed = new Set<string>([...generatedNames, ...includeShadowed])
           inlineForHash = inlineForHash.filter((s) => !shadowed.has(s.name))
