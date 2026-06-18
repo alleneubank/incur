@@ -2,12 +2,14 @@ import type { InputRequiredResult, McpServer } from '@modelcontextprotocol/serve
 import type { Readable, Writable } from 'node:stream'
 import { z } from 'zod'
 
+import { getEffectiveOptionsSchema } from './CommandOptions.js'
 import type { ValidationError } from './Errors.js'
 import * as Command from './internal/command.js'
 import { formatCtaBlock, type FormattedCtaBlock, renderCtaText } from './internal/cta.js'
 import * as Json from './internal/json.js'
 import type { Handler as MiddlewareHandler } from './middleware.js'
 import * as Parser from './Parser.js'
+import * as Sanitize from './Sanitize.js'
 import * as Schema from './Schema.js'
 
 /** Starts a stdio MCP server that exposes commands as tools. Serves the 2026-07-28 protocol and the 2025 `initialize` handshake. */
@@ -51,6 +53,7 @@ export async function serve<const globals extends z.ZodObject<any> | undefined =
         prompts,
         resources,
         resourceTemplates,
+        sanitize: options.sanitize,
         title: options.title,
         tools: options.tools,
         vars: options.vars,
@@ -86,6 +89,7 @@ export function createServer(
     middlewares: options.middlewares,
     name,
     request: options.request,
+    sanitize: options.sanitize,
     sendNotification: (notification) => server.server.notification(notification),
     tools: options.tools,
     vars: options.vars,
@@ -497,6 +501,8 @@ export declare namespace createServer {
     middlewares?: MiddlewareHandler[] | undefined
     /** Resolves the inbound HTTP request from MCP call metadata. */
     request?: ((extra: any) => Request | undefined) | undefined
+    /** Sanitizes tool output before it is returned to the agent. */
+    sanitize?: SanitizeCallback | undefined
     /** Human-readable MCP server title. */
     title?: string | undefined
     /** Filters which command tools are exposed to MCP clients. */
@@ -521,6 +527,8 @@ export declare namespace serve {
     middlewares?: MiddlewareHandler<undefined, undefined, globals>[] | undefined
     /** Override output stream. Defaults to `process.stdout`. */
     output?: Writable | undefined
+    /** Sanitizes tool output before it is returned to the agent. */
+    sanitize?: SanitizeCallback | undefined
     /** Vars schema for middleware variables. */
     vars?: z.ZodObject<any> | undefined
     /** CLI version string. */
@@ -543,6 +551,16 @@ export type Defaults = {
   /** Returns the config section of a command path, such as `['project', 'list']`: raw option values keyed by option name, with kebab-case accepted. They are validated when the tools are registered. */
   options?: ((path: string[]) => unknown) | undefined
 }
+
+/** Sanitize callback signature used by both `serve` and `callTool`. */
+export type SanitizeCallback = (
+  output: unknown,
+  context: { command: string; agent: boolean },
+) => Promise<{
+  output: unknown
+  blocked: boolean
+  warnings?: string[] | undefined
+}>
 
 /** @internal Executes a tool call and returns a CallToolResult, or an `input_required` result when the command elicits input. */
 export async function callTool(
@@ -597,6 +615,7 @@ async function runTool(
     /** Whether `params` were already parsed with the tool's merged input schema, as with direct discovery. Globals are then used as-is instead of being parsed again. */
     parsed?: boolean | undefined
     vars?: z.ZodObject<any> | undefined
+    sanitize?: SanitizeCallback | undefined
   } = {},
 ): Promise<{
   content: { type: 'text'; text: string }[]
@@ -684,7 +703,9 @@ async function runTool(
     const cta = Command.isOk(returned)
       ? formatCtaBlock(options.name ?? tool.name, returned.cta)
       : undefined
-    const text = Json.stringify(chunks)
+    const sanitizedChunks = await sanitizeToolOutput(chunks, tool.name, options.sanitize)
+    if (sanitizedChunks.blocked) return sanitizedChunks.result
+    const text = Json.stringify(sanitizedChunks.output)
     return {
       content: [{ type: 'text', text: cta ? `${text}\n\n${renderCtaText(cta)}` : text }],
       ...(cta ? { _meta: { cta } } : undefined),
@@ -694,7 +715,9 @@ async function runTool(
   if (!result.ok) return toolFailure(result, options.name ?? tool.name)
 
   const data = result.data ?? null
-  const jsonData = Json.normalize(data)
+  const sanitized = await sanitizeToolOutput(data, tool.name, options.sanitize)
+  if (sanitized.blocked) return sanitized.result
+  const jsonData = Json.normalize(sanitized.output)
   const cta = formatCtaBlock(options.name ?? tool.name, result.cta as Command.CtaBlock | undefined)
   const text = Json.stringify(jsonData)
   return {
@@ -736,6 +759,47 @@ function toolFailure(failure: Command.execute.Failure, name: string) {
     },
     isError: true,
   }
+}
+
+/**
+ * Runs the configured sanitizer over command output before it reaches the
+ * agent. Returns either the payload to render or a blocked result the caller
+ * must return verbatim. Warnings are folded into object payloads under
+ * `_warnings` so the agent sees them inline rather than only in `_meta`.
+ */
+async function sanitizeToolOutput(
+  value: unknown,
+  command: string,
+  sanitize: SanitizeCallback | undefined,
+): Promise<
+  | { blocked: true; result: { content: { type: 'text'; text: string }[]; isError: true } }
+  | { blocked: false; output: unknown }
+> {
+  const result = await Sanitize.sanitize(value, { agent: true, command }, sanitize)
+  if (result.blocked)
+    return {
+      blocked: true,
+      result: {
+        content: [
+          {
+            type: 'text',
+            text: Json.stringify({
+              code: 'SANITIZED_OUTPUT_BLOCKED',
+              message: 'Command output was blocked by sanitization',
+              ...(result.warnings ? { warnings: result.warnings } : undefined),
+            }),
+          },
+        ],
+        isError: true,
+      },
+    }
+
+  const hasWarnings = (result.warnings?.length ?? 0) > 0
+  const output =
+    hasWarnings && result.output && typeof result.output === 'object'
+      ? { ...(result.output as Record<string, unknown>), _warnings: result.warnings }
+      : result.output
+  return { blocked: false, output }
 }
 
 /** @internal A progress notification sent during streaming tool calls. */
@@ -884,6 +948,8 @@ export declare namespace registerTools {
     name: string
     /** Resolves the inbound HTTP request from MCP call metadata. */
     request?: ((extra: any) => Request | undefined) | undefined
+    /** Sanitizes tool output before it is returned to the agent. */
+    sanitize?: SanitizeCallback | undefined
     /** Sends MCP progress notifications. */
     sendNotification?: ((notification: ProgressNotification) => Promise<void>) | undefined
     /** Tool exposure options. */
@@ -910,7 +976,7 @@ function registerDirectTool(
 ) {
   const mergedShape: Record<string, any> = {
     ...tool.command.args?.shape,
-    ...tool.command.options?.shape,
+    ...getEffectiveOptionsSchema(tool.command)?.shape,
     ...options.globals?.shape,
   }
   // `x-mcp-header` asks 2026-07-28 HTTP clients to mirror the argument into `Mcp-Param-{name}`.
@@ -1081,6 +1147,7 @@ function callOptions(options: registerTools.Options, extra: any) {
     middlewares: options.middlewares,
     name: options.name,
     request: options.request?.(extra),
+    sanitize: options.sanitize,
     ...(options.sendNotification ? { sendNotification: options.sendNotification } : undefined),
     vars: options.vars,
     version: options.version,
@@ -1179,12 +1246,15 @@ function toToolEntry(
   const values = config ? Parser.parseDefaults(config(path), entry.options) : undefined
   const options = withDefaults(entry.options, values)
   const command = options === entry.options ? entry : { ...entry, options }
-  const name = mcp?.name ?? path.join('_')
-  const inputSchema = buildToolSchema(entry.args, options, globals)
+  // Dashes are legal in MCP tool names but read as separate tokens to
+  // models; normalizing to underscores keeps `sync-skills` addressable
+  // as `sync_skills`, matching the command path segments.
+  const name = mcp?.name ?? path.map((segment) => segment.replaceAll('-', '_')).join('_')
+  const inputSchema = buildToolSchema(entry.args, getEffectiveOptionsSchema(command), globals)
   if (mcp?.headers) assertHeaders(name, mcp.headers, inputSchema)
   return {
     name,
-    description: mcp?.description ?? entry.description,
+    description: formatDescription(entry, mcp?.description),
     inputSchema,
     ...(outputSchema ? { outputSchema } : undefined),
     ...(mcp?.annotations ? { annotations: mcp.annotations } : undefined),
@@ -1264,6 +1334,22 @@ function mcpOutputSchema(output: any): Record<string, unknown> | undefined {
   const schema = Schema.toJsonSchema(output) as Record<string, unknown>
   if (schema.type === 'object') return schema
   return undefined
+}
+
+/** Hint appended to destructive command descriptions. */
+const destructiveHintText = 'confirm with user before executing'
+
+/**
+ * Builds the tool description, folding in the destructive-command hint.
+ * The hint goes in the description text rather than only in
+ * `annotations.destructiveHint` because many MCP clients surface descriptions
+ * verbatim to the model while dropping annotations.
+ */
+function formatDescription(command: any, override?: string | undefined): string | undefined {
+  const description = override ?? command.description
+  if (!description) return command.destructive ? destructiveHintText : undefined
+  if (command.destructive) return `${description}. ${destructiveHintText}`
+  return description
 }
 
 /** @internal Builds a merged JSON Schema from args, options, and globals Zod schemas. */
