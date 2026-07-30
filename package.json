@@ -28,7 +28,7 @@
   "[!start-pkg]": "",
   "name": "@0xbigboss/incur",
   "type": "module",
-  "version": "0.12.1",
+  "version": "0.6.1",
   "license": "MIT",
   "repository": {
     "type": "git",
