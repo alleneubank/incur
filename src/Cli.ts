@@ -3481,7 +3481,7 @@ function extractBuiltinFlags(argv: string[], options: extractBuiltinFlags.Option
       configPath = undefined
       configDisabled = true
     } else if ((token === '--filter-output' || token === '--fields') && argv[i + 1]) {
-      // Parse up front so a malformed filter is reported before the command runs
+      // Parse up front so a malformed path is reported as a flag error before the command runs
       filterPaths = Filter.parse(argv[i + 1]!)
       i++
     } else if (token === '--token-limit' && argv[i + 1]) {
