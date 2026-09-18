@@ -3150,7 +3150,7 @@ describe('help', () => {
 
     const { output, exitCode } = await serve(cli, ['clean', 'a', 'b', '--format', 'json'])
     expect(exitCode).toBe(1)
-    expect(JSON.parse(output)).toEqual({ code: 'UNKNOWN', message: 'Unexpected argument: b' })
+    expect(JSON.parse(output)).toEqual({ code: 'UNKNOWN', message: 'Unexpected positional argument 2; this command takes 1: <target>' })
     expect(run).not.toHaveBeenCalled()
   })
 
@@ -3160,7 +3160,7 @@ describe('help', () => {
 
     const { output, exitCode } = await serve(cli, ['info', 'extra', '--format', 'json'])
     expect(exitCode).toBe(1)
-    expect(JSON.parse(output)).toEqual({ code: 'UNKNOWN', message: 'Unexpected argument: extra' })
+    expect(JSON.parse(output)).toEqual({ code: 'UNKNOWN', message: 'Unexpected positional argument 1; this command takes none (pass values as --flags)' })
     expect(run).not.toHaveBeenCalled()
   })
 
@@ -3174,7 +3174,7 @@ describe('help', () => {
 
     const { output, exitCode } = await serve(cli, ['clean', 'zzzz', 'b', '--format', 'json'])
     expect(exitCode).toBe(1)
-    expect(JSON.parse(output)).toEqual({ code: 'UNKNOWN', message: 'Unexpected argument: b' })
+    expect(JSON.parse(output)).toEqual({ code: 'UNKNOWN', message: 'Unexpected positional argument 2; this command takes 1: <target>' })
     expect(run).not.toHaveBeenCalled()
   })
 

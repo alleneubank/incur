@@ -14,16 +14,27 @@ describe('parse', () => {
 
   test('rejects a positional after the last scalar arg', () => {
     expect(() => Parser.parse(['a', 'b'], { args: z.object({ target: z.string() }) })).toThrow(
-      expect.objectContaining({ name: 'Incur.ParseError', message: 'Unexpected argument: b' }),
+      expect.objectContaining({
+        name: 'Incur.ParseError',
+        message: 'Unexpected positional argument 2; this command takes 1: <target>',
+      }),
     )
   })
 
   test('rejects positionals when there is no args schema', () => {
     expect(() => Parser.parse(['extra'])).toThrow(
-      expect.objectContaining({ name: 'Incur.ParseError', message: 'Unexpected argument: extra' }),
+      expect.objectContaining({
+        name: 'Incur.ParseError',
+        message:
+          'Unexpected positional argument 1; this command takes none (pass values as --flags)',
+      }),
     )
     expect(() => Parser.parse(['extra'], { args: z.object({}) })).toThrow(
-      expect.objectContaining({ name: 'Incur.ParseError', message: 'Unexpected argument: extra' }),
+      expect.objectContaining({
+        name: 'Incur.ParseError',
+        message:
+          'Unexpected positional argument 1; this command takes none (pass values as --flags)',
+      }),
     )
   })
 
@@ -39,13 +50,13 @@ describe('parse', () => {
         args: z.object({ target: z.string() }),
         options: z.object({ format: z.string() }),
       }),
-    ).toThrow('Unexpected argument: b')
+    ).toThrow('Unexpected positional argument 2; this command takes 1: <target>')
   })
 
   test('-- treats following tokens as positionals, including flag-shaped tokens', () => {
     expect(() =>
       Parser.parse(['a', '--', '--force'], { args: z.object({ target: z.string() }) }),
-    ).toThrow('Unexpected argument: --force')
+    ).toThrow('Unexpected positional argument 2; this command takes 1: <target>')
     expect(
       Parser.parse(['--', '--force'], { args: z.object({ paths: z.array(z.string()) }) }),
     ).toEqual({ args: { paths: ['--force'] }, options: {} })
@@ -226,6 +237,30 @@ describe('parse', () => {
     expect(result.options).toEqual({ noConnect: true })
   })
 
+  test('throws ParseError for a positional beyond the args schema, without echoing it', () => {
+    const parse = () =>
+      Parser.parse(['C1', 'secret-wxyz'], { args: z.object({ channel: z.string() }) })
+    expect(parse).toThrow(
+      expect.objectContaining({
+        name: 'Incur.ParseError',
+        message: 'Unexpected positional argument 2; this command takes 1: <channel>',
+      }),
+    )
+    expect(parse).not.toThrow(/wxyz/)
+  })
+
+  test('throws ParseError for a positional when the command takes none', () => {
+    expect(() =>
+      Parser.parse(['U123'], { options: z.object({ user: z.string().optional() }) }),
+    ).toThrow(
+      expect.objectContaining({
+        name: 'Incur.ParseError',
+        message:
+          'Unexpected positional argument 1; this command takes none (pass values as --flags)',
+      }),
+    )
+  })
+
   test('throws ParseError for --no-<x> when neither <x> nor noX is registered', () => {
     expect(() =>
       Parser.parse(['--no-unknown'], {
@@ -302,6 +337,15 @@ describe('parse', () => {
       options: z.object({ dry: z.boolean() }),
     })
     expect(result.options).toEqual({ dry: true })
+  })
+
+  test('a boolean flag takes an explicit true or false value', () => {
+    const options = z.object({ dry: z.boolean(), name: z.string().optional() })
+    expect(Parser.parse(['--dry', 'false'], { options }).options).toEqual({ dry: false })
+    expect(Parser.parse(['--dry', 'true', '--name', 'x'], { options }).options).toEqual({
+      dry: true,
+      name: 'x',
+    })
   })
 
   test('applies default values for missing options', () => {

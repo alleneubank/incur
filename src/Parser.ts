@@ -150,8 +150,16 @@ export function parse<
       rawArgs[key] = positionals[j]!
     }
   }
-  if (!variadic && positionals.length > keys.length)
-    throw new ParseError({ message: `Unexpected argument: ${positionals[keys.length]}` })
+  if (!variadic && positionals.length > keys.length) {
+    // The value is not echoed: a misplaced positional can be a credential.
+    const takes =
+      keys.length === 0
+        ? 'none (pass values as --flags)'
+        : `${keys.length}: ${keys.map((key) => `<${key}>`).join(' ')}`
+    throw new ParseError({
+      message: `Unexpected positional argument ${keys.length + 1}; this command takes ${takes}`,
+    })
+  }
 
   // Validate args through zod
   const args = argsSchema ? zodParse(argsSchema, rawArgs) : {}
