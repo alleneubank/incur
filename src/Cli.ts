@@ -332,14 +332,17 @@ export function create(
   const lazy = new Map<string, () => Promise<void>>()
   const loadAll = () =>
     Promise.all([...pending, ...[...lazy.values()].map((load) => load())]).then(() => {})
-  const mcpHandler = createMcpHttpHandler(mcpServer?.name ?? name, version ?? '0.0.0', {
-    cache: mcpServer?.cache,
-    instructions: mcpServer?.instructions,
-    ...features,
-    stateless: mcpServer?.stateless,
-    title: mcpServer?.title,
-    tools: mcpServer?.tools,
-  })
+  const mcpServerEnabled = !mcpServerDisabled(def.mcp)
+  const mcpHandler = mcpServerEnabled
+    ? createMcpHttpHandler(mcpServer?.name ?? name, version ?? '0.0.0', {
+        cache: mcpServer?.cache,
+        instructions: mcpServer?.instructions,
+        ...features,
+        stateless: mcpServer?.stateless,
+        title: mcpServer?.title,
+        tools: mcpServer?.tools,
+      })
+    : undefined
 
   if (mcpSource) {
     pending.push(
@@ -585,7 +588,7 @@ export function create(
         format: def.format,
         features,
         globals: globalsDesc,
-        mcp: def.mcp === false ? false : mcpServer,
+        mcp: mcpServerEnabled ? mcpServer : false,
         middlewares,
         outputPolicy: def.outputPolicy,
         package: def.package,
@@ -841,7 +844,7 @@ export declare namespace create {
     /**
      * MCP integration.
      *
-     * - A remote source (`string`, `URL`, or `{ url, headers?, fetch? }`) generates root commands from that server's tools.
+     * - A remote source (`string`, `URL`, or `{ url, headers?, fetch?, server? }`) generates root commands from that server's tools. Set `server: false` on the source to omit this CLI's `--mcp` / `mcp add` / HTTP `/mcp`.
      * - An object without `url` configures this CLI's MCP server (`mcp add`, `--mcp`, HTTP `/mcp`).
      * - `false` disables `--mcp`, `mcp add`, and their help (parallel to `sync: false`). On a CLI mounted as a command group, `false` also hides its commands from MCP clients.
      */
@@ -4022,6 +4025,12 @@ type McpServerConfig = {
 function isMcpSource(value: unknown): value is McpSource.Source {
   if (typeof value === 'string' || value instanceof URL) return true
   return typeof value === 'object' && value !== null && 'url' in value
+}
+
+function mcpServerDisabled(mcp: unknown): boolean {
+  if (mcp === false) return true
+  if (typeof mcp !== 'object' || mcp === null || !('url' in mcp)) return false
+  return (mcp as { server?: unknown }).server === false
 }
 
 function mcpServerConfig(mcp: unknown): McpServerConfig | undefined {
