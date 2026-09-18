@@ -326,18 +326,30 @@ export function create(
     resourceTemplates: [] as Mcp.ResourceTemplate[],
   }
   const pending: Promise<void>[] = []
+  const mcpSource = isMcpSource(def.mcp) ? def.mcp : undefined
+  const mcpServer = mcpServerConfig(def.mcp)
   // Remote MCP groups resolve on first use, keyed by their command name.
   const lazy = new Map<string, () => Promise<void>>()
   const loadAll = () =>
     Promise.all([...pending, ...[...lazy.values()].map((load) => load())]).then(() => {})
-  const mcpHandler = createMcpHttpHandler(def.mcp?.name ?? name, version ?? '0.0.0', {
-    cache: def.mcp?.cache,
-    instructions: def.mcp?.instructions,
+  const mcpHandler = createMcpHttpHandler(mcpServer?.name ?? name, version ?? '0.0.0', {
+    cache: mcpServer?.cache,
+    instructions: mcpServer?.instructions,
     ...features,
-    stateless: def.mcp?.stateless,
-    title: def.mcp?.title,
-    tools: def.mcp?.tools,
+    stateless: mcpServer?.stateless,
+    title: mcpServer?.title,
+    tools: mcpServer?.tools,
   })
+
+  if (mcpSource) {
+    pending.push(
+      (async () => {
+        const resolved = await McpSource.resolve(mcpSource)
+        const generated = McpSource.generateCommands(resolved)
+        for (const [toolName, command] of generated) commands.set(toolName, command as CommandEntry)
+      })(),
+    )
+  }
 
   if (def.openapi && rootFetch) {
     pending.push(
@@ -573,7 +585,7 @@ export function create(
         format: def.format,
         features,
         globals: globalsDesc,
-        mcp: def.mcp,
+        mcp: def.mcp === false ? false : mcpServer,
         middlewares,
         outputPolicy: def.outputPolicy,
         package: def.package,
@@ -826,9 +838,16 @@ export declare namespace create {
           | Promise<InferReturn<output>>
           | AsyncGenerator<InferReturn<output>, unknown, unknown>)
       | undefined
-    /** Options for MCP integration. Set to `false` to hide this CLI's commands from MCP clients when it is mounted as a command group. */
+    /**
+     * MCP integration.
+     *
+     * - A remote source (`string`, `URL`, or `{ url, headers?, fetch? }`) generates root commands from that server's tools.
+     * - An object without `url` configures this CLI's MCP server (`mcp add`, `--mcp`, HTTP `/mcp`).
+     * - `false` disables `--mcp`, `mcp add`, and their help (parallel to `sync: false`). On a CLI mounted as a command group, `false` also hides its commands from MCP clients.
+     */
     mcp?:
       | false
+      | McpSource.Source
       | {
           /** Target specific agents by default (e.g. `['claude-code', 'cursor']`). */
           agents?: string[] | undefined
@@ -969,10 +988,13 @@ async function serveImpl(
   const displayName = resolveDisplayName(name, options.aliases)
   const skillsEnabled = options.sync !== false
   const updateEnabled = options.update !== false
+  const mcpEnabled = options.mcp !== false
+  const mcpServer = mcpServerConfig(options.mcp)
   const sync = options.sync === false ? undefined : options.sync
-  const builtins = skillsEnabled
-    ? builtinCommands
-    : builtinCommands.filter((command) => command.name !== 'skills')
+  const builtins = builtinCommands.filter(
+    (command) =>
+      (skillsEnabled || command.name !== 'skills') && (mcpEnabled || command.name !== 'mcp'),
+  )
 
   function writeln(s: string) {
     stdout(s.endsWith('\n') ? s : `${s}\n`)
@@ -1070,6 +1092,7 @@ async function serveImpl(
           nonFlags.length <= 1,
           configFlag,
           !updateEnabled,
+          !mcpEnabled,
         ))
           for (const value of flag.split(', ').map((f) => f.split(' ')[0]!))
             if (value.startsWith(current) && !candidates.some((c) => c.value === value))
@@ -1210,7 +1233,7 @@ async function serveImpl(
   }
 
   // --mcp: start as MCP stdio server
-  if (mcpFlag) {
+  if (mcpFlag && mcpEnabled) {
     try {
       // Globals passed to the server apply to every call. Only those are validated: a required
       // global may still come with each call.
@@ -1228,7 +1251,7 @@ async function serveImpl(
             loader: options.config?.loader,
           })
         : undefined
-      await Mcp.serve(options.mcp?.name ?? name, options.version ?? '0.0.0', commands, {
+      await Mcp.serve(mcpServer?.name ?? name, options.version ?? '0.0.0', commands, {
         defaults: {
           globals: serverGlobals,
           ...(config
@@ -1241,11 +1264,11 @@ async function serveImpl(
         vars: options.vars,
         version: options.version,
         sanitize: options.sanitize,
-        ...(options.mcp?.cache ? { cache: options.mcp.cache } : undefined),
-        ...(options.mcp?.instructions ? { instructions: options.mcp.instructions } : undefined),
+        ...(mcpServer?.cache ? { cache: mcpServer.cache } : undefined),
+        ...(mcpServer?.instructions ? { instructions: mcpServer.instructions } : undefined),
         ...options.features,
-        ...(options.mcp?.title ? { title: options.mcp.title } : undefined),
-        ...(options.mcp?.tools ? { tools: options.mcp.tools } : undefined),
+        ...(mcpServer?.title ? { title: mcpServer.title } : undefined),
+        ...(mcpServer?.tools ? { tools: mcpServer.tools } : undefined),
       })
     } catch (error) {
       // An invalid global or config file stops the server before it connects
@@ -1575,7 +1598,7 @@ async function serveImpl(
   }
 
   // mcp add/doctor: register or smoke-test CLI MCP server integration.
-  const mcpIdx = builtinIdx(filtered, name, commands, 'mcp')
+  const mcpIdx = mcpEnabled ? builtinIdx(filtered, name, commands, 'mcp') : -1
   if (mcpIdx !== -1) {
     const builtin = findBuiltin('mcp')!
     const mcpSub = filtered[mcpIdx + 1]
@@ -1622,8 +1645,8 @@ async function serveImpl(
 
     // Parse --command / -c and --agent, spaced or with `=`. A blank or option-shaped value is
     // missing, so it cannot swallow the next flag.
-    let command = options.mcp?.command
-    const agents: string[] = [...(options.mcp?.agents ?? [])]
+    let command = mcpServer?.command
+    const agents: string[] = [...(mcpServer?.agents ?? [])]
     for (let i = 0; i < rest.length; i++) {
       const token = rest[i]!
       const eq = token.indexOf('=')
@@ -1642,7 +1665,7 @@ async function serveImpl(
     }
 
     try {
-      const mcpName = options.mcp?.name ?? name
+      const mcpName = mcpServer?.name ?? name
       // Progress and the summary are for people; an explicit format prints only the result.
       if (!formatExplicit) stdout('Registering MCP server...')
       const result = await SyncMcp.register(mcpName, {
@@ -1726,6 +1749,7 @@ async function serveImpl(
           hideBuiltins,
           hideSkills: !skillsEnabled,
           hideUpdate: !updateEnabled,
+          hideMcp: !mcpEnabled,
           root: true,
         }),
       )
@@ -1746,6 +1770,7 @@ async function serveImpl(
           hideBuiltins,
           hideSkills: !skillsEnabled,
           hideUpdate: !updateEnabled,
+          hideMcp: !mcpEnabled,
           root: true,
         }),
       )
@@ -1783,6 +1808,7 @@ async function serveImpl(
           hideBuiltins,
           hideSkills: !skillsEnabled,
           hideUpdate: !updateEnabled,
+          hideMcp: !mcpEnabled,
           root: true,
         }),
       )
@@ -1820,6 +1846,7 @@ async function serveImpl(
             hideBuiltins,
             hideSkills: !skillsEnabled,
             hideUpdate: !updateEnabled,
+            hideMcp: !mcpEnabled,
             root: true,
           }),
         )
@@ -1835,6 +1862,7 @@ async function serveImpl(
             hideBuiltins,
             hideSkills: !skillsEnabled,
             hideUpdate: !updateEnabled,
+            hideMcp: !mcpEnabled,
             root: isRoot,
           }),
         )
@@ -1868,6 +1896,7 @@ async function serveImpl(
           hideBuiltins,
           hideSkills: !skillsEnabled,
           hideUpdate: !updateEnabled,
+          hideMcp: !mcpEnabled,
           root: isRootCmd,
         }),
       )
@@ -3292,6 +3321,7 @@ declare namespace serveImpl {
     /** Trusted npm package for generated commands. */
     package?: string | undefined
     mcp?:
+      | false
       | {
           agents?: string[] | undefined
           cache?: Mcp.CacheHint | undefined
@@ -3688,7 +3718,8 @@ async function runMcpDoctor(
   output.on('data', (chunk) => chunks.push(chunk.toString()))
 
   let serveError: unknown
-  const done = Mcp.serve(options.mcp?.name ?? name, options.version ?? '0.0.0', commands, {
+  const mcpServer = mcpServerConfig(options.mcp)
+  const done = Mcp.serve(mcpServer?.name ?? name, options.version ?? '0.0.0', commands, {
     input,
     output,
     middlewares: options.middlewares,
@@ -3696,10 +3727,10 @@ async function runMcpDoctor(
     globals: options.globals?.schema,
     vars: options.vars,
     version: options.version,
-    ...(options.mcp?.instructions ? { instructions: options.mcp.instructions } : undefined),
+    ...(mcpServer?.instructions ? { instructions: mcpServer.instructions } : undefined),
     ...options.features,
-    ...(options.mcp?.title ? { title: options.mcp.title } : undefined),
-    tools: { ...options.mcp?.tools, discovery: 'direct' },
+    ...(mcpServer?.title ? { title: mcpServer.title } : undefined),
+    tools: { ...mcpServer?.tools, discovery: 'direct' },
   }).catch((error) => {
     serveError = error
   })
@@ -3977,15 +4008,35 @@ function isFetchSource(value: unknown): value is FetchSource {
   return typeof source.fetch === 'function' && source.url instanceof URL
 }
 
+type McpServerConfig = {
+  agents?: string[] | undefined
+  cache?: Mcp.CacheHint | undefined
+  command?: string | undefined
+  instructions?: string | undefined
+  name?: string | undefined
+  stateless?: boolean | undefined
+  title?: string | undefined
+  tools?: Mcp.ToolFilter | undefined
+}
+
+function isMcpSource(value: unknown): value is McpSource.Source {
+  if (typeof value === 'string' || value instanceof URL) return true
+  return typeof value === 'object' && value !== null && 'url' in value
+}
+
+function mcpServerConfig(mcp: unknown): McpServerConfig | undefined {
+  if (mcp === false || mcp === undefined || isMcpSource(mcp)) return undefined
+  if (typeof mcp !== 'object' || mcp === null) return undefined
+  return mcp as McpServerConfig
+}
+
 function isMcpSourceDefinition(value: unknown): value is {
   description?: string | undefined
   mcp: McpSource.Source
   outputPolicy?: OutputPolicy | undefined
 } {
   if (typeof value !== 'object' || value === null || !('mcp' in value)) return false
-  const source = (value as { mcp?: unknown }).mcp
-  if (typeof source === 'string' || source instanceof URL) return true
-  return typeof source === 'object' && source !== null && 'url' in source
+  return isMcpSource((value as { mcp?: unknown }).mcp)
 }
 
 function resolveFetch(source: FetchSource): FetchHandler {
