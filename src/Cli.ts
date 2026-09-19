@@ -1183,9 +1183,15 @@ async function serveImpl(
   /** Reports an error raised before a command resolves, like command option errors, and exits. */
   function reportError(error: unknown) {
     const output = {
-      code: error instanceof ValidationError ? 'VALIDATION_ERROR' : 'UNKNOWN',
+      code:
+        error instanceof ValidationError
+          ? 'VALIDATION_ERROR'
+          : error instanceof IncurError
+            ? error.code
+            : 'UNKNOWN',
       message: error instanceof Error ? error.message : String(error),
       ...(error instanceof ValidationError ? { fieldErrors: error.fieldErrors } : undefined),
+      ...(error instanceof IncurError ? { retryable: error.retryable } : undefined),
     }
     if (human) writelnErr(formatHumanError(output))
     else writelnErr(Formatter.format(output, formatFlag))
@@ -1193,7 +1199,7 @@ async function serveImpl(
   }
 
   // The command is not resolved yet, so stop at its first flag: it may take a value.
-  const filtered = parseGlobalOptions(false, {})
+  let filtered = parseGlobalOptions(false, {})
   if (!filtered) return
 
   // Load deferred groups only when this invocation can reach them: by name, or through tree-wide modes.

@@ -925,6 +925,51 @@ describe('serve', () => {
     expect(stderrOnly).toContain('COMMAND_NOT_FOUND')
   })
 
+  test.each([
+    {
+      name: 'a global option parse error',
+      argv: ['send', '--network'],
+      code: 'INVALID_ARGUMENT',
+    },
+    { name: 'a failed update', argv: ['--update'], code: 'UPDATE_FAILED' },
+    { name: 'mcp add with a missing value', argv: ['mcp', 'add', '--command'], code: 'UNKNOWN' },
+    {
+      name: 'a jsonl stream that throws',
+      argv: ['stream', '--format', 'jsonl'],
+      code: 'UNKNOWN',
+    },
+    { name: 'an incremental stream that throws', argv: ['stream'], code: 'stream broke' },
+  ])('$name writes the error to stderr', async ({ argv, code }) => {
+    __mockInstall = new Error('binary installer failed')
+    const cli = Cli.create('test', {
+      globals: z.object({ network: z.string().default('mainnet') }),
+    })
+      .command('send', { run: () => ({ sent: true }) })
+      .command('stream', {
+        async *run() {
+          yield { n: 1 }
+          throw new Error('stream broke')
+        },
+      })
+    let stdoutOnly = ''
+    let stderrOnly = ''
+    let exitCode: number | undefined
+    await cli.serve(argv, {
+      stdout(s) {
+        stdoutOnly += s
+      },
+      stderr(s) {
+        stderrOnly += s
+      },
+      exit(c) {
+        exitCode = c
+      },
+    })
+    expect(exitCode).toBe(1)
+    expect(stdoutOnly).not.toContain(code)
+    expect(stderrOnly).toContain(code)
+  })
+
   test('outputs data only by default', async () => {
     const cli = Cli.create('test')
     cli.command('greet', {
@@ -1130,6 +1175,18 @@ describe('serve', () => {
             description: see all available commands
       "
     `)
+  })
+
+  test('argument parser errors have a machine-readable code', async () => {
+    const cli = Cli.create('test')
+    cli.command('ping', { run: () => ({ ok: true }) })
+
+    const { output, exitCode } = await serve(cli, ['ping', '--unknown', '--format', 'json'])
+    expect(exitCode).toBe(1)
+    expect(JSON.parse(output)).toMatchObject({
+      code: 'INVALID_ARGUMENT',
+      message: 'Unknown flag: --unknown',
+    })
   })
 
   test('wraps handler errors in error output', async () => {
@@ -3150,7 +3207,11 @@ describe('help', () => {
 
     const { output, exitCode } = await serve(cli, ['clean', 'a', 'b', '--format', 'json'])
     expect(exitCode).toBe(1)
-    expect(JSON.parse(output)).toEqual({ code: 'UNKNOWN', message: 'Unexpected positional argument 2; this command takes 1: <target>' })
+    expect(JSON.parse(output)).toEqual({
+      code: 'INVALID_ARGUMENT',
+      message: 'Unexpected positional argument 2; this command takes 1: <target>',
+      retryable: false,
+    })
     expect(run).not.toHaveBeenCalled()
   })
 
@@ -3160,7 +3221,11 @@ describe('help', () => {
 
     const { output, exitCode } = await serve(cli, ['info', 'extra', '--format', 'json'])
     expect(exitCode).toBe(1)
-    expect(JSON.parse(output)).toEqual({ code: 'UNKNOWN', message: 'Unexpected positional argument 1; this command takes none (pass values as --flags)' })
+    expect(JSON.parse(output)).toEqual({
+      code: 'INVALID_ARGUMENT',
+      message: 'Unexpected positional argument 1; this command takes none (pass values as --flags)',
+      retryable: false,
+    })
     expect(run).not.toHaveBeenCalled()
   })
 
@@ -3174,7 +3239,11 @@ describe('help', () => {
 
     const { output, exitCode } = await serve(cli, ['clean', 'zzzz', 'b', '--format', 'json'])
     expect(exitCode).toBe(1)
-    expect(JSON.parse(output)).toEqual({ code: 'UNKNOWN', message: 'Unexpected positional argument 2; this command takes 1: <target>' })
+    expect(JSON.parse(output)).toEqual({
+      code: 'INVALID_ARGUMENT',
+      message: 'Unexpected positional argument 2; this command takes 1: <target>',
+      retryable: false,
+    })
     expect(run).not.toHaveBeenCalled()
   })
 
@@ -8222,12 +8291,12 @@ describe('globals', () => {
       {
         global: '--network',
         option: '--data',
-        error: { code: 'UNKNOWN', message: 'Missing value for flag: --network' },
+        error: { code: 'INVALID_ARGUMENT', message: 'Missing value for flag: --network' },
       },
       {
         global: '-s -n',
         option: '-s -d',
-        error: { code: 'UNKNOWN', message: 'Missing value for flag: -n' },
+        error: { code: 'INVALID_ARGUMENT', message: 'Missing value for flag: -n' },
       },
       {
         global: '--limit abc',
