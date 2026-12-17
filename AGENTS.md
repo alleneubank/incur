@@ -105,4 +105,6 @@ Split mixed work at the **upstreamability boundary**. A generic extension point 
 
 **Package identity.** The published name is `@alleneubank/incur`. Changesets frontmatter must use that name, not `incur` or `@0xbigboss/incur`. Repository URL is `https://github.com/alleneubank/incur`.
 
+**TypeScript package only.** The fork carries upstream's language ports under `langs/` unchanged but does not build, test, version, or release them. They belong to upstream's registry names (crates.io `incur` and `incur-macros`, PyPI `incur-cli`, and the `incur@<version>` Zig release asset), and their differential tests compare against upstream's TypeScript behavior, which the fork deliberately changes. CI therefore has no port jobs, no `release-langs` workflow, and no port version check, and `changeset:version` runs `changeset version` alone so the port manifests keep upstream's version. Re-add those pieces only after deciding to publish the ports under fork-owned names.
+
 **Trusted publishing.** CI publishes with npm OIDC (`id-token: write` on the Main workflow). Do not add classic npm tokens that bypass 2FA. Configure the npm trusted publisher for `@alleneubank/incur` as GitHub Actions on `alleneubank/incur`, workflow `Main`.
