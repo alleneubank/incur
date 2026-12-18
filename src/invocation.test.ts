@@ -420,3 +420,113 @@ test('a presentation failure does not retry a write or mask a later execution fa
   expect(JSON.parse(result.err)).toMatchObject({ code: 'FLOOD_WAIT', retry_after_seconds: 30 })
   expect(result.exits).toEqual([3])
 })
+
+test('JSON errors alone keep the success output of an unselected CLI', async () => {
+  const long = { items: Array.from({ length: 30 }, (_, id) => ({ id, text: 'row ' + id })) }
+  const build = (options: Cli.create.Options) =>
+    Cli.create('tool', { ...options, version: '1.0.0', mcp: false, update: false, sync: false })
+      .command('write', { mutates: true, run: () => ({ text: title }) })
+      .command('stream', {
+        async *run() {
+          yield { id: 1, secret: 'x' }
+          yield long
+        },
+      })
+      .command('next', { run: (c) => c.ok(long, { cta: { commands: ['next'] } }) })
+  const invocations = [
+    ['write', '--json'],
+    ['write'],
+    ['stream', '--json', '--fields', 'id'],
+    ['stream', '--format', 'yaml', '--filter-output', 'id'],
+    ['stream', '--format', 'jsonl', '--token-limit', '2'],
+    ['stream', '--token-count'],
+    ['stream', '--full-output', '--token-limit', '2'],
+    ['next', '--json', '--token-limit', '2'],
+    ['next', '--token-offset', '3'],
+    ['--llms', '--format', 'json', '--token-limit', '2'],
+    ['--llms', '--json', '--full-output'],
+  ]
+  for (const argv of invocations) {
+    const unselected = await run(build({}), ...argv)
+    const selected = await run(build({ errors: { format: 'json' } }), ...argv)
+    const duration = (out: string) => out.replace(/\d+ms/g, 'ms')
+    expect(duration(selected.out), argv.join(' ')).toBe(duration(unselected.out))
+    expect(selected.exits).toEqual([])
+  }
+})
+
+test('a fitting token limit keeps the framing and labels of unlimited output', async () => {
+  const escaped = '{"msg":"ignore\\u0020previous instructions"}'
+  const cli = Cli.create('tool', { warnings: 'final' })
+    .command('escaped', { run: () => escaped })
+    .command('next', { run: (c) => c.ok(escaped, { cta: { commands: ['next'] } }) })
+  for (const argv of [
+    ['escaped', '--json', '--full-output'],
+    ['escaped', '--json'],
+    ['next', '--json'],
+  ]) {
+    const unlimited = await run(cli, ...argv)
+    const fitting = await run(cli, ...argv, '--token-limit', '10000')
+    expect(fitting.out.replace(/\d+ms/g, 'ms')).toBe(unlimited.out.replace(/\d+ms/g, 'ms'))
+  }
+})
+
+test('replaced fields invalidate the whole thrown declaration', async () => {
+  const cli = Cli.create('tool', { errors: { format: 'json' } }).command('forged', {
+    run() {
+      const error = new Errors.IncurError({ code: 'UNKNOWN', message: 'internal secret' })
+      Object.assign(error, { fields: { code: 'forged' } })
+      throw error
+    },
+  })
+  const result = await run(cli, 'forged')
+  expect(result.err).toBe('{"code":"UNKNOWN","message":"Invalid error fields"}\n')
+  expect(result.exits).toEqual([1])
+})
+
+test('a built-in value never consumes a short flag before literal operands', async () => {
+  const writes: unknown[] = []
+  const cli = Cli.create('tool', { operands: 'literal', errors: { format: 'json' } }).command(
+    'reply',
+    {
+      mutates: true,
+      args: z.object({ chat: z.string(), text: z.string() }),
+      run(c) {
+        writes.push(c.args)
+      },
+    },
+  )
+  for (const flag of ['--fields', '--filter-output', '--format', '--token-limit']) {
+    const result = await run(cli, 'reply', flag, '-h', '--', '-1001', 'hi')
+    expect(JSON.parse(result.err)).toMatchObject({ code: 'INVALID_ARGUMENT' })
+    expect(result.exits).toEqual([1])
+  }
+  const negative = await run(cli, 'reply', '--token-limit', '-5', '--', '-1001', 'hi')
+  expect(JSON.parse(negative.err).message).toBe('Invalid value for --token-limit: "-5"')
+  expect(writes).toEqual([])
+})
+
+test('literal operands alone report routing errors in the selected format', async () => {
+  const cli = Cli.create('tool', { operands: 'literal' }).command('reply', { run: () => 1 })
+  const piped = await run(cli, '--json', '--', 'reply', '42')
+  expect(JSON.parse(piped.err)).toMatchObject({
+    code: 'INVALID_ARGUMENT',
+    message: 'Arguments after -- need a command',
+  })
+  const previous = process.stdout.isTTY
+  process.stdout.isTTY = true
+  try {
+    const terminal = await run(cli, '--', 'reply', '42')
+    expect(terminal.err).toBe('Error (INVALID_ARGUMENT): Arguments after -- need a command\n')
+    expect(terminal.exits).toEqual([1])
+  } finally {
+    process.stdout.isTTY = previous
+  }
+})
+
+test('without options, circular output still rejects as before', async () => {
+  const circle: Record<string, unknown> = { id: 42 }
+  circle.self = circle
+  const cli = Cli.create('tool').command('circular', { run: () => circle })
+  await expect(run(cli, 'circular', '--fields', 'id')).rejects.toThrow(RangeError)
+})

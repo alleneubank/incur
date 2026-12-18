@@ -654,7 +654,21 @@ export function create(
         }
         result = Command.fromError(error)
         if (!mode) {
-          owner.event({ type: 'stderr', text: Formatter.format(result.error, 'toon') + '\n' })
+          // Report like any other serve error: prose at a terminal, otherwise the requested format.
+          let flags: { format: Formatter.Format; formatExplicit: boolean } = {
+            format: 'toon',
+            formatExplicit: false,
+          }
+          try {
+            flags = extractBuiltinFlags(head)
+          } catch {
+            /* The flags themselves may be the failure being reported. */
+          }
+          const text =
+            owner.tty && !flags.formatExplicit
+              ? formatHumanError(result.error)
+              : Formatter.format(result.error, flags.format, { pretty: owner.tty })
+          owner.event({ type: 'stderr', text: text.endsWith('\n') ? text : text + '\n' })
           owner.event({ type: 'exit', code: result.exitCode ?? 1 })
           return
         }
@@ -1059,6 +1073,8 @@ async function serveImpl(
   options: serveImpl.Options,
 ): Promise<Completion | undefined> {
   const { tty, event, input, mode } = options
+  // Final warnings label built-in values before formatting. Otherwise built-ins keep their own output.
+  const labeled = mode?.final === true
   const { literal, hook } = input
   const progress = (text: string) => event({ type: 'progress', text })
   const stdout = (text: string) => event({ type: 'stdout', text })
@@ -1394,7 +1410,7 @@ async function serveImpl(
     try {
       const result = await Update.install(name, updateOptions)
       applied = true
-      if (mode && (!human || tokenCount || tokenLimit != null || fullOutput))
+      if (labeled && (!human || tokenCount || tokenLimit != null || fullOutput))
         return { type: 'builtin', data: result }
       if (human) {
         const lines = [
@@ -1585,7 +1601,7 @@ async function serveImpl(
         return
       }
       const manifest = buildManifest(scopedCommands, prefix, options.globals?.schema, scopedRoot)
-      if (mode) return { type: 'builtin', data: manifest }
+      if (labeled) return { type: 'builtin', data: manifest }
       writeManifest(formatOutput(manifest, formatFlag))
       return
     }
@@ -1598,7 +1614,7 @@ async function serveImpl(
       return
     }
     const manifest = buildIndexManifest(scopedCommands, prefix, options.globals?.schema, scopedRoot)
-    if (mode) return { type: 'builtin', data: manifest }
+    if (labeled) return { type: 'builtin', data: manifest }
     writeManifest(formatOutput(manifest, formatFlag))
     return
   }
@@ -1786,11 +1802,11 @@ async function serveImpl(
         progress('\r\x1b[K')
         writeln(lines.join('\n'))
       }
-      if (fullOutput || formatExplicit || (mode && (tokenCount || tokenLimit != null))) {
+      if (fullOutput || formatExplicit || (labeled && (tokenCount || tokenLimit != null))) {
         const output: Record<string, unknown> = { skills: result.paths }
         if (body) output.body = body
         if (fullOutput && result.agents.length > 0) output.agents = result.agents
-        if (mode) return { type: 'builtin', data: output }
+        if (labeled) return { type: 'builtin', data: output }
         writeln(formatOutput(output, formatExplicit ? formatFlag : 'toon'))
       }
     } catch (err) {
@@ -1854,7 +1870,7 @@ async function serveImpl(
           ),
           diagnostic: result,
         }
-      if (mode) return { type: 'builtin', data: result }
+      if (labeled) return { type: 'builtin', data: result }
       writeln(formatOutput(result, formatExplicit ? formatFlag : 'toon'))
       if (!result.ok) exit(1)
       return
@@ -1922,7 +1938,7 @@ async function serveImpl(
         }
         writeln(lines.join('\n'))
       }
-      if (mode && (fullOutput || formatExplicit || tokenCount || tokenLimit != null))
+      if (labeled && (fullOutput || formatExplicit || tokenCount || tokenLimit != null))
         return {
           type: 'builtin',
           data: { name: mcpName, command: result.command, agents: result.agents },
@@ -2201,7 +2217,7 @@ async function serveImpl(
       if (effectiveOpts) s.options = Schema.toJsonSchema(effectiveOpts)
       if (cmd.output) s.output = Schema.toJsonSchema(cmd.output)
       if (options.globals?.schema) s.globals = Schema.toJsonSchema(options.globals.schema)
-      if (mode) return { type: 'builtin', data: schemaResult }
+      if (labeled) return { type: 'builtin', data: schemaResult }
       writeln(formatOutput(schemaResult, format))
     } else {
       // Legacy `--schema` flag returns flat format: { args, env, options, output }
@@ -2211,7 +2227,7 @@ async function serveImpl(
       if (effectiveOpts) result.options = Schema.toJsonSchema(effectiveOpts)
       if (cmd.output) result.output = Schema.toJsonSchema(cmd.output)
       if (options.globals?.schema) result.globals = Schema.toJsonSchema(options.globals.schema)
-      if (mode) return { type: 'builtin', data: result }
+      if (labeled) return { type: 'builtin', data: result }
       writeln(formatOutput(result, format))
     }
     return
@@ -2296,6 +2312,7 @@ async function serveImpl(
       start,
       format,
       render,
+      renderOutput,
       hidden: !renderOutput && !fullOutput,
       notice: noticeCta,
     })
@@ -3631,6 +3648,10 @@ declare namespace serveImpl {
 const validFormats = new Set(['toon', 'json', 'yaml', 'md', 'jsonl'] as const)
 
 class MissingValue extends ParseError {}
+/** A token that reads as a flag rather than a value. Negative numbers stay values. */
+function flagLike(token: string) {
+  return token.length > 1 && token.startsWith('-') && !Number.isFinite(Number(token))
+}
 function extractBuiltinFlags(argv: string[], options: extractBuiltinFlags.Options = {}) {
   let fullOutput = false
   let llms = false
@@ -3667,7 +3688,7 @@ function extractBuiltinFlags(argv: string[], options: extractBuiltinFlags.Option
         '--token-offset',
         cfgFlag,
       ].includes(token) &&
-      (!argv[i + 1] || argv[i + 1]!.startsWith('--'))
+      (!argv[i + 1] || flagLike(argv[i + 1]!))
     )
       throw new MissingValue({ message: 'Missing value for flag: ' + token })
     if (token === '--full-output') fullOutput = true

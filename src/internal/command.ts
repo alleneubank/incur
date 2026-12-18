@@ -295,8 +295,11 @@ export function errorResult(opts: ErrorOptions): never {
   return { [sentinel]: 'error', code, message, hint, retryable, exitCode, cta, fields } as never
 }
 
-/** @internal Builds the failed result for `error()` options. Every transport renders this shape. */
-export function failure(options: ErrorOptions): execute.Failure {
+/**
+ * @internal Builds the failed result for `error()` options. Every transport renders this shape.
+ * An invalid field set replaces the whole declaration, including any short message.
+ */
+export function failure(options: ErrorOptions, shortMessage?: string): execute.Failure {
   let fields
   try {
     fields = snapshot(options)
@@ -315,6 +318,7 @@ export function failure(options: ErrorOptions): execute.Failure {
     },
     ...(cta ? { cta } : undefined),
     ...(exitCode !== undefined ? { exitCode } : undefined),
+    ...(shortMessage !== undefined ? { shortMessage } : undefined),
   }
 }
 
@@ -326,13 +330,7 @@ export function fromError(error: unknown): execute.Failure {
       error: { code: 'VALIDATION_ERROR', message: error.message, fieldErrors: error.fieldErrors },
       shortMessage: error.shortMessage,
     }
-  if (error instanceof IncurError) {
-    const outcome = failure(error)
-    return {
-      ...outcome,
-      shortMessage: outcome.error.code === error.code ? error.shortMessage : undefined,
-    }
-  }
+  if (error instanceof IncurError) return failure(error, error.shortMessage)
   return failure({
     code: 'UNKNOWN',
     message: error instanceof Error ? error.message : String(error),

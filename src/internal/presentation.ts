@@ -7,6 +7,7 @@ import * as Sanitize from '../Sanitize.js'
 import * as Command from './command.js'
 import { formatCtaBlock, type FormattedCtaBlock } from './cta.js'
 import type { delivery, RecordOutput } from './delivery.js'
+import * as Envelope from './envelope.js'
 import { isRecord } from './helpers.js'
 import { formatHumanError, formatHumanCta, mergeFormattedCtas } from './human.js'
 import * as Json from './json.js'
@@ -23,23 +24,13 @@ export type Completion =
   | { type: 'builtin'; data: unknown }
   | { type: 'text' | 'protocol' | 'handoff' | 'withheld' }
 
-type View = {
-  format: Formatter.Format
+type View = Envelope.View & {
   formatExplicit: boolean
-  fullOutput: boolean
-  human: boolean
   command: string
   displayName: string
   start: number
   hidden: boolean
   gateway: boolean
-  render?: ((value: unknown) => string | undefined) | undefined
-  notice?: FormattedCtaBlock | undefined
-  filterPaths?: Filter.FilterPath[] | undefined
-  schema?: Record<string, unknown> | undefined
-  tokenCount: boolean
-  tokenLimit?: number | undefined
-  tokenOffset?: number | undefined
 }
 
 const blocked = 'Output withheld by the sanitizer'
@@ -63,18 +54,6 @@ const line = (s: string) => (!s || s.endsWith('\n') ? s : s + '\n')
 function warn(labels: Set<string>) {
   return labels.size ? 'Warnings:\n' + [...labels].map((label) => '- ' + label + '\n').join('') : ''
 }
-function marked(value: unknown, labels: Set<string>, write = false, cta?: FormattedCtaBlock) {
-  const collision =
-    isRecord(value) &&
-    (Object.hasOwn(value, '_warnings') ||
-      (cta && Object.hasOwn(value, 'cta')) ||
-      (write && controls.some((key) => Object.hasOwn(value, key))))
-  const base = collision ? { value } : value
-  const content = cta ? { ...(isRecord(base) ? base : { data: base ?? null }), cta } : base
-  if (!labels.size) return content
-  return { ...(isRecord(content) ? content : { value: content ?? null }), _warnings: [...labels] }
-}
-
 /** Keep effect state and warning provenance outside of returned data. */
 export function presentation(
   name: string,
@@ -87,6 +66,21 @@ export function presentation(
   chunks: ReturnType<typeof delivery>['chunks'],
 ) {
   const { json, final, sanitize } = options
+  /**
+   * Places framework keys at the root of the emitted record. A value that already owns one moves
+   * under `value`. Without final warnings, `_warnings` keeps its legacy meaning and belongs to the value.
+   */
+  function marked(value: unknown, set: Set<string>, write = false, cta?: FormattedCtaBlock) {
+    const collision =
+      isRecord(value) &&
+      ((final && Object.hasOwn(value, '_warnings')) ||
+        (cta && Object.hasOwn(value, 'cta')) ||
+        (write && controls.some((key) => Object.hasOwn(value, key))))
+    const base = collision ? { value } : value
+    const content = cta ? { ...(isRecord(base) ? base : { data: base ?? null }), cta } : base
+    if (!set.size) return content
+    return { ...(isRecord(content) ? content : { value: content ?? null }), _warnings: [...set] }
+  }
   const view: View = {
     displayName: name,
     command: name,
@@ -94,7 +88,9 @@ export function presentation(
     format: 'toon',
     formatExplicit: false,
     fullOutput: false,
+    pretty: tty,
     human: tty,
+    renderOutput: true,
     hidden: false,
     gateway: false,
     tokenCount: false,
@@ -112,8 +108,10 @@ export function presentation(
     command: view.command,
     duration: Math.round(performance.now() - view.start) + 'ms',
   })
+  // Reads without final warnings keep the success output serve has always written.
+  const compatible = () => !final && effect !== 'write'
   const scan = (value: unknown, set = labels) => {
-    if (final) Sanitize.scan(value, true, set)
+    if (final) Sanitize.scanGraph(value, set)
   }
   function inspect(value: unknown, set = labels) {
     scan(value, set)
@@ -233,9 +231,13 @@ export function presentation(
       if (result.warnings?.length && isRecord(value))
         value = { ...value, _warnings: result.warnings }
     }
+    // Envelope.render projects and formats compatible reads itself.
+    if (compatible()) return value
     if (view.hidden) return
     if (value !== raw) scan(value, visible)
-    if (view.filterPaths && value != null && (!streaming || final))
+    // Without final warnings, incremental chunks print unprojected, as serve always has.
+    const projected = final || !streaming || !incremental()
+    if (view.filterPaths && value != null && projected)
       value = Filter.apply(value, view.filterPaths)
 
     const data = value === undefined ? undefined : Json.normalize(value)
@@ -260,14 +262,21 @@ export function presentation(
     const custom =
       terminal() && !streaming && !tokenCount && data != null ? view.render?.(data) : undefined
     scan(custom, set)
-    // A JSON string is interpreted only in a standalone JSON position. Wrapped data is literal.
-    const standalone = fmt === 'json' && !fullOutput && !cta
-    const paging = tokenCount || tokenLimit != null || tokenOffset > 0
-    const basisValue = fmt === 'json' && (standalone || paging) ? Json.interpret(data) : data
-    if (basisValue !== data) scan(basisValue, set)
-    if (standalone) data = basisValue
+    // Formatter interprets a JSON string only where the data stands alone. Wrapped data is literal.
+    const alone = fmt === 'json' ? Json.interpret(data) : data
+    const wrapped = !!cta && !fullOutput && !terminal()
+    if (!wrapped && !fullOutput && alone !== data) {
+      scan(alone, set)
+      data = alone
+    }
+    // The page basis is the record without warnings. Under full output it is the data alone.
+    const basisValue = wrapped && !tokenCount ? marked(data, new Set(), false, cta) : alone
+    // An interpreted basis that is not the output reaches it only through a count or a cut window.
+    const paged = new Set<string>()
+    if (basisValue === alone && alone !== data) scan(alone, paged)
     const basis = custom ?? format(basisValue)
     if (tokenCount) {
+      for (const label of paged) set.add(label)
       count += estimateTokenCount(basis)
       if (chunk) return ''
       return countText(set)
@@ -278,19 +287,7 @@ export function presentation(
       const end = Math.min(total, offset + (tokenLimit ?? total))
       if (tokenOffset > 0 || end < total) {
         const window = sliceByTokens(basis, offset, end)
-        if (!final && !write) {
-          const text =
-            window + '\n[truncated: showing tokens ' + offset + '–' + end + ' of ' + total + ']'
-          if (fullOutput)
-            return line(
-              format({
-                ok: true,
-                data: text,
-                meta: { ...info, ...(end < total ? { nextOffset: end } : {}) },
-              }),
-            )
-          return line(text) + (terminal() && cta ? line(formatHumanCta(cta)) : '')
-        }
+        for (const label of paged) set.add(label)
         scan(window, set)
         if (write) set.add(chunk ? repeat : 'Write output truncated. Do not repeat the command')
         const page = write
@@ -330,8 +327,6 @@ export function presentation(
     if (fullOutput && !chunk) return line(format(marked({ ok: true, data, meta: info }, set)))
     if (final && jsonl && Array.isArray(data) && !cta && (data.length || !set.size))
       return line(format(data.map((row) => marked(row, set, write))))
-    if (!final && !write)
-      return line(format(cta ? { ...(isRecord(data) ? data : { data }), cta } : data))
     return line(format(marked(data, set, write, cta)))
   }
   function countText(set: Set<string>) {
@@ -339,10 +334,35 @@ export function presentation(
     if (terminal()) return count + '\n' + warn(set)
     return line(format(set.size ? marked({ tokenCount: count }, set) : count))
   }
+  /** One incremental chunk, or nothing for a buffered one, as serve writes it without final warnings. */
+  function compatibleChunk(data: unknown): RecordOutput {
+    if (!incremental()) {
+      buffer.push(data)
+      return {}
+    }
+    if (view.format === 'jsonl')
+      return { out: Envelope.terminated(Json.stringify({ type: 'chunk', data })) }
+    if (!view.renderOutput) return {}
+    const text = Envelope.truncate(Formatter.format(data, view.format), view).text
+    return { out: Envelope.terminated(text) }
+  }
+  /** The success output of a compatible read after any incremental chunks. */
+  function compatibleSuccess(data: unknown, block: Success['cta']) {
+    const cta = formatCtaBlock(view.displayName, block)
+    const info = { ...meta(), ...(cta ? { cta } : undefined) }
+    if (streaming && incremental()) {
+      if (view.format === 'jsonl')
+        return Envelope.terminated(JSON.stringify({ type: 'done', ok: true, meta: info }))
+      return cta ? Envelope.terminated(formatHumanCta(cta)) : ''
+    }
+    const lines = Envelope.render({ ok: true, data, meta: info }, view, !streaming)
+    return lines.map((output) => output.text).join('')
+  }
   async function chunk(raw: unknown): Promise<RecordOutput> {
     const own = new Set<string>()
     try {
       const data = await prepare(raw, own)
+      if (compatible()) return compatibleChunk(data)
       if (view.hidden) return {}
       if (!incremental()) {
         if (!withheld) buffer.push(data)
@@ -416,6 +436,7 @@ export function presentation(
       const data = streaming ? buffer : await prepare(result.data, labels)
       if (streaming && !view.hidden) scan(result.data)
       if (withheld) return fallback(withheld)
+      if (compatible()) return { out: compatibleSuccess(data, result.cta), err: notices }
       const hideCta = effect === 'write' || (final && !!sanitize)
       const cta = hideCta
         ? undefined
@@ -437,6 +458,7 @@ export function presentation(
     }
   }
   return {
+    final,
     view,
     finish,
     mutate,
