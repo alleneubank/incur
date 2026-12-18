@@ -1,11 +1,14 @@
 import { z } from 'zod'
 
 import { getEffectiveOptionsSchema, resolveCommandOptions } from '../CommandOptions.js'
-import type { FieldError } from '../Errors.js'
+import type { ErrorOptions as Options, FieldError } from '../Errors.js'
 import { IncurError, ValidationError } from '../Errors.js'
 import type { Context as MiddlewareContext, Handler as MiddlewareHandler } from '../middleware.js'
 import * as Parser from '../Parser.js'
 import { toJsonSchema } from '../Schema.js'
+import { unwind, remoteTools } from './continuation.js'
+import { snapshot } from './fields.js'
+import { bind } from './parser.js'
 
 /** @internal Sentinel symbol for `ok()` and `error()` return values. */
 const sentinel = Symbol.for('incur.sentinel')
@@ -24,20 +27,7 @@ type OkResult = {
 }
 
 /** @internal Options for the `error()` context helper. A thrown `IncurError` carries the same fields. */
-export type ErrorOptions = {
-  /** Machine-readable error code (e.g. `'NOT_AUTHENTICATED'`). */
-  code: string
-  /** Suggested commands to run next. */
-  cta?: CtaBlock | undefined
-  /** Process exit code. Defaults to `1`. */
-  exitCode?: number | undefined
-  /** Actionable hint for the user. */
-  hint?: string | undefined
-  /** Human-readable error message. */
-  message: string
-  /** Whether the operation can be retried. */
-  retryable?: boolean | undefined
-}
+export type ErrorOptions = Options<CtaBlock>
 
 /** @internal A tagged error result. */
 type ErrorResult = ErrorOptions & { [sentinel]: 'error' }
@@ -76,7 +66,7 @@ export async function execute(command: any, options: execute.Options): Promise<e
     resolveResultReady = r
   })
 
-  const runCommand = async () => {
+  function prepare() {
     // Parse args and options
     let args: Record<string, unknown>
     let parsedOptions: Record<string, unknown>
@@ -84,12 +74,16 @@ export async function execute(command: any, options: execute.Options): Promise<e
 
     if (parseMode === 'argv') {
       // CLI mode: parse both args and options from argv tokens
-      const parsed = Parser.parse(argv, {
-        alias: command.alias as Record<string, string> | undefined,
-        args: command.args,
-        defaults: options.defaults,
-        options: effectiveOptions,
-      })
+      const parsed = bind(
+        argv,
+        {
+          alias: command.alias as Record<string, string> | undefined,
+          args: command.args,
+          defaults: options.defaults,
+          options: effectiveOptions,
+        },
+        options.append,
+      )
       args = parsed.args
       parsedOptions = parsed.options
     } else if (parseMode === 'split') {
@@ -110,19 +104,26 @@ export async function execute(command: any, options: execute.Options): Promise<e
       parsedOptions as Record<string, unknown>,
     )
 
+    return { args, control, resolvedOptions }
+  }
+
+  let prepared: ReturnType<typeof prepare> | undefined
+  const runCommand = async () => {
+    const { args, control, resolvedOptions } = prepared ?? prepare()
     // Parse env
     const commandEnv = command.env ? Parser.parseEnv(command.env, envSource) : {}
 
     // Build sentinel helpers
     const okFn = (data: unknown, meta: { cta?: CtaBlock | undefined } = {}): never =>
       ({ [sentinel]: 'ok', data, cta: meta.cta }) as never
-    const errorFn = (opts: ErrorOptions): never => ({ [sentinel]: 'error', ...opts }) as never
+    const errorFn = errorResult
 
     // Short-circuit when dry-run is requested: return the resolved context without executing.
     // This lets users validate inputs and see what would run without side effects.
     // `path` (not `name`) is the resolved command path (e.g. "deploy"), matching the
     // caller's expectation that `command` identifies the subcommand, not the CLI binary name.
     if (control.dryRun) {
+      options.settle?.preview()
       result = {
         ok: true,
         data: {
@@ -136,6 +137,11 @@ export async function execute(command: any, options: execute.Options): Promise<e
       return
     }
 
+    if (
+      options.settle &&
+      (command.mutates || command.options?.shape.dryRun || remoteTools.has(command))
+    )
+      options.settle.mutate()
     const raw = command.run({
       agent,
       args,
@@ -167,6 +173,10 @@ export async function execute(command: any, options: execute.Options): Promise<e
     // When middleware is active, runCommand suspends until the stream is fully consumed,
     // keeping the middleware chain alive around the stream's lifetime.
     if (isAsyncGenerator(raw)) {
+      if (options.settle) {
+        result = { stream: raw }
+        return
+      }
       if (middlewares.length > 0) {
         streamConsumed = new Promise<void>((r) => {
           resolveStreamConsumed = r
@@ -204,7 +214,8 @@ export async function execute(command: any, options: execute.Options): Promise<e
     // Parse CLI-level env
     const cliEnv = envSchema ? Parser.parseEnv(envSchema, envSource) : {}
 
-    if (middlewares.length > 0) {
+    if (options.append || options.settle) prepared = prepare()
+    if (middlewares.length > 0 || options.settle) {
       const errorFn = (opts: ErrorOptions): never => {
         // Side-effect: set result directly (handles both `return c.error()` and bare `c.error()`)
         result = failure(opts)
@@ -228,6 +239,17 @@ export async function execute(command: any, options: execute.Options): Promise<e
         var: varsMap,
         version,
       }
+
+      if (options.settle)
+        return await unwind(
+          middlewares,
+          mwCtx,
+          async () => {
+            await runCommand()
+            return result!
+          },
+          options.settle.consume,
+        )
 
       const composed = middlewares.reduceRight(
         (next: () => Promise<void>, mw) => async () => {
@@ -266,11 +288,25 @@ export function varDefaults(schema: z.ZodObject<any> | undefined) {
   return vars
 }
 
+/** Snapshot the declaration before returning control to the handler. */
+export function errorResult(opts: ErrorOptions): never {
+  const fields = snapshot(opts)
+  const { code, message, hint, retryable, exitCode, cta } = opts
+  return { [sentinel]: 'error', code, message, hint, retryable, exitCode, cta, fields } as never
+}
+
 /** @internal Builds the failed result for `error()` options. Every transport renders this shape. */
 export function failure(options: ErrorOptions): execute.Failure {
+  let fields
+  try {
+    fields = snapshot(options)
+  } catch {
+    return { ok: false, error: { code: 'UNKNOWN', message: 'Invalid error fields' } }
+  }
   const { code, cta, exitCode, hint, message, retryable } = options
   return {
     ok: false,
+    ...(fields ? { fields } : undefined),
     error: {
       code,
       message,
@@ -288,8 +324,15 @@ export function fromError(error: unknown): execute.Failure {
     return {
       ok: false,
       error: { code: 'VALIDATION_ERROR', message: error.message, fieldErrors: error.fieldErrors },
+      shortMessage: error.shortMessage,
     }
-  if (error instanceof IncurError) return failure(error)
+  if (error instanceof IncurError) {
+    const outcome = failure(error)
+    return {
+      ...outcome,
+      shortMessage: outcome.error.code === error.code ? error.shortMessage : undefined,
+    }
+  }
   return failure({
     code: 'UNKNOWN',
     message: error instanceof Error ? error.message : String(error),
@@ -434,6 +477,12 @@ export declare namespace execute {
   type Options = {
     /** Whether the consumer is an agent. */
     agent: boolean
+    /** Admit literal operands after head option collection. */
+    append?: ((positionals: string[]) => void) | undefined
+    /** CLI-only continuation and effect boundary. */
+    settle?:
+      | { mutate: () => void; preview: () => void; consume: Parameters<typeof unwind>[3] }
+      | undefined
     /** Raw positional tokens (already separated from flags). For HTTP/MCP, pass `[]`. */
     argv: string[]
     /** Default option values from config file. */
@@ -479,6 +528,12 @@ export declare namespace execute {
   type Failure = {
     /** Whether the command succeeded. Always `false`. */
     ok: false
+    /** Full upstream value to scan in memory only. */
+    source?: unknown
+    /** Short form for CLI presentation. */
+    shortMessage?: string | undefined
+    /** Auxiliary data kept outside transport envelopes. */
+    fields?: ErrorOptions['fields']
     /** Error details, rendered as the `error` of the output envelope. */
     error: {
       /** Machine-readable error code. */
@@ -499,10 +554,9 @@ export declare namespace execute {
   }
 
   /** Result of executing a command. */
-  type Result =
-    | { ok: true; data: unknown; cta?: CtaBlock | undefined }
-    | Failure
-    | { stream: AsyncGenerator<unknown, unknown, unknown> }
+  type Success = { ok: true; data: unknown; cta?: CtaBlock | undefined }
+  /** Settled result or a stream owned by the transport. */
+  type Result = Success | Failure | { stream: AsyncGenerator<unknown, unknown, unknown> }
 }
 
 /** @internal Type guard for sentinel results. */

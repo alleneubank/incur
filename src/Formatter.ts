@@ -11,12 +11,12 @@ export function format(value: unknown, fmt: Format = 'toon', options: format.Opt
   if (value == null) return ''
   if (fmt === 'json') {
     const space = options.pretty === false ? undefined : 2
-    if (typeof value === 'string') {
-      const trimmed = value.trim()
-      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-        try {
-          return JSON.stringify(JSON.parse(value), null, space)
-        } catch {}
+    const interpreted = Json.interpret(value)
+    if (interpreted !== value) {
+      try {
+        return JSON.stringify(interpreted, null, space)
+      } catch {
+        /* A deeply nested JSON string can be parsed but exceed the serializer stack. */
       }
     }
     return Json.stringify(value, space)

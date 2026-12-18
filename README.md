@@ -852,6 +852,46 @@ async *run(c) {
 }
 ```
 
+### Literal operands and reliable CLI results
+
+The serving root can opt into three independent behaviors for all its commands, including mounted commands. The defaults stay unchanged. These options apply to CLI invocation. HTTP and MCP keep their transport envelopes.
+
+```ts
+const cli = Cli.create('notes', {
+  operands: 'literal',
+  errors: { format: 'json' },
+  warnings: 'final',
+  update: false,
+  mcp: false,
+})
+
+cli.command('save', {
+  mutates: true,
+  args: z.object({ id: z.coerce.number(), text: z.string() }),
+  run(c) {
+    if (c.args.id === 0)
+      return c.error({
+        code: 'WAIT',
+        message: 'Wait 30 seconds',
+        retryable: true,
+        exitCode: 3,
+        fields: { retry_after_seconds: 30 },
+      })
+    return saveNote(c.args)
+  },
+})
+```
+
+With `operands: 'literal'`, place the command and all options before the first bare `--`. Everything after it is positional, including negative IDs, empty strings, later separators and flag names. Preview with `notes save --dry-run -- -1001 --help`. Apply once with `notes save -- -1001 --help`. Spaced booleans are resolved before operands are bound. Use `--no-dry-run` for explicit negation. An unused operand or a missing flag value fails before the action. Fetch gateways encode each operand as a single path segment and reject empty, dot, dot-dot and invalid Unicode segments and head paths containing a query or fragment.
+
+Pass arguments as an array. Verify that the launcher preserves the application argv, including a leading separator and shell hook markers. For a Node script use `[script, ...argv]`. With Bun 1.4.4 use `[script, '--', ...argv]` for a script and `argv` directly for a compiled executable. A launcher that drops the first separator can turn a refusal into a write. The CLI cannot recover a token it never received.
+
+With `errors: { format: 'json' }`, a failure writes one compact JSON line to stderr regardless of success format, terminal, filters or token limits. Check the process status. Incremental chunks can precede a failure. Valid error statuses are 1 through 255 and the default is 1. Both `c.error` and `Errors.IncurError` accept `fields` even without the switches. Use plain JSON records with finite numbers and dense arrays. Framework keys are reserved at the top level and `__proto__`, `constructor`, `prototype` and `toJSON` are reserved at any depth. Supply disclosure-safe messages, hints, fields and suggested commands.
+
+With `warnings: 'final'`, the scanner checks keys, values, metadata and the final presentation. Matches survive redaction, filtering, token counts and pagination. Only top-level `_warnings` on a framework record carries trusted labels. Scalars, arrays and objects with conflicting keys can appear under `value`. JSONL repeats aggregate warnings on each array row. Stream chunks carry their own labels and the terminal record carries the union. Terminals show a warning block. A custom sanitizer controls the released success data and suppresses success CTAs. A blocked read or framework preview fails closed.
+
+A limited read or preview returns a window with `meta.truncated`, `offset`, exclusive `end`, `total` and, when progress is possible, `nextOffset`. A full envelope keeps the window in `data`. Counts with warnings include `tokenCount`. Either output switch waits for middleware and stream cleanup and protects declared writes. Mark every write with `mutates: true`. Non-GET/HEAD gateways, remote tools and handler-managed dry runs also receive write protection. Positive write offsets are refused. Counts still execute writes. Truncated or withheld write results stay successful after successful execution and carry a warning when the stream is available. No continuation is offered. Never repeat a write to recover its output. A broken descriptor can lose bytes, and a real handler or middleware failure can follow a side effect. Verify state independently before deciding what to do.
+
 ### Inferred types
 
 Type safety isn’t just for humans – agents building CLIs with incur get immediate feedback when they pass the wrong argument type or return the wrong shape. Schemas flow through generics so `run` callbacks, `output`, and `cta` commands are all fully inferred with zero manual annotations:

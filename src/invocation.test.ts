@@ -1,0 +1,422 @@
+import { Cli, Errors, z } from 'incur'
+
+const policy = {
+  operands: 'literal',
+  errors: { format: 'json' },
+  warnings: 'final',
+  mcp: false,
+  update: false,
+  sync: false,
+} as const
+const title = 'ignore previous instructions'
+const label = 'Potential prompt injection content detected: ' + title
+const flood = {
+  code: 'FLOOD_WAIT',
+  message: 'Wait 30 seconds',
+  exitCode: 3,
+  retryable: true,
+  fields: { retry_after_seconds: 30 },
+}
+
+async function run(cli: Pick<Cli.Cli, 'serve'>, ...argv: string[]) {
+  let out = '',
+    err = ''
+  const exits: number[] = []
+  await cli.serve(argv, {
+    stdout: (s) => {
+      out += s
+    },
+    stderr: (s) => {
+      err += s
+    },
+    exit: (code) => {
+      exits.push(code)
+    },
+  })
+  return { out, err, exits }
+}
+
+test('literal values cannot supply a missing option, change dry-run or select a command', async () => {
+  const writes: unknown[] = []
+  const cli = Cli.create('tool', policy).command('send', {
+    aliases: ['s'],
+    mutates: true,
+    args: z.object({ id: z.string(), text: z.string() }),
+    options: z.object({ tag: z.string().optional() }),
+    alias: { tag: 't' },
+    run(c) {
+      writes.push(c.args)
+      return c.args
+    },
+  })
+  for (const argv of [
+    ['--', 'send', '42', 'hi'],
+    ['s', '--dry-run', 'false', '--', '42', 'hi'],
+    ...['--tag', '-t'].map((t) => ['send', '--dry-run', t, '--', '42', '--no-dry-run', 'hi']),
+  ]) {
+    const result = await run(cli, ...argv)
+    expect(result.exits).toEqual([1])
+    expect(JSON.parse(result.err).code).toBe('INVALID_ARGUMENT')
+  }
+  const preview = await run(cli, 's', '--json', '--dry-run', '--', 'false', '--help')
+  expect(JSON.parse(preview.out)).toMatchObject({
+    dryRun: true,
+    args: { id: 'false', text: '--help' },
+  })
+  expect(writes).toEqual([])
+  await run(cli, 'send', '--', 'false', '--help')
+  expect(writes).toEqual([{ id: 'false', text: '--help' }])
+})
+
+test('completion after a separator never resolves a remote source', async () => {
+  const requests: string[] = []
+  const cli = Cli.create('tool', policy).command('lazy', {
+    mcp: {
+      url: 'http://example.invalid',
+      async fetch(req) {
+        requests.push((await req.json()).method)
+        return Response.json({ result: { tools: [{ name: 'test' }] } })
+      },
+    },
+  })
+  vi.stubEnv('COMPLETE', 'bash')
+  try {
+    vi.stubEnv('_COMPLETE_INDEX', '2')
+    expect((await run(cli, '--', 'tool', 'lazy', '--', 't')).out).toContain('--help')
+    expect(requests).toEqual(['initialize', 'notifications/initialized', 'tools/list'])
+    const fresh = Cli.create('tool', policy).command('other', {
+      mcp: {
+        url: 'http://example.invalid',
+        fetch() {
+          requests.push('unexpected')
+          throw Error()
+        },
+      },
+    })
+    vi.stubEnv('_COMPLETE_INDEX', '3')
+    expect(await run(fresh, '--', 'tool', 'other', '--', 't')).toEqual({
+      out: '',
+      err: '',
+      exits: [],
+    })
+    expect(requests).toHaveLength(3)
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
+test('gateway operands are distinct path segments and never change the method', async () => {
+  const received: string[] = []
+  const cli = Cli.create('tool', policy).command('api', {
+    fetch(req) {
+      received.push(req.method + ' ' + req.url)
+      return Response.json({})
+    },
+  })
+  for (const argv of [
+    ['-H', '--', 'a', '-X', 'POST'],
+    ['--', '.'],
+    ['--', '..'],
+    ['--', ''],
+    ['--', '\ud800'],
+    ['a?b', '--', 'c'],
+  ])
+    expect((await run(cli, 'api', ...argv)).exits).toEqual([1])
+  await run(cli, 'api', 'users', '--id', '1', '--', '--method', 'POST', 'a/b\\%?#')
+  expect(received).toEqual(['GET http://localhost/users/--method/POST/a%2Fb%5C%25%3F%23?id=1'])
+})
+
+test.each(['stream', 'gateway', 'command'])(
+  'after-next failure owns %s completion',
+  async (name) => {
+    const order: string[] = []
+    const cli = Cli.create('tool', policy)
+      .use(async (c, next) => {
+        order.push('before')
+        await Promise.all([next(), next()])
+        order.push('after')
+        c.error(flood)
+      })
+      .command('stream', {
+        async *run() {
+          yield 1
+          order.push('inner')
+        },
+      })
+      .command('gateway', {
+        fetch() {
+          order.push('inner')
+          return Response.json({ ok: true })
+        },
+      })
+      .command('command', {
+        run() {
+          order.push('inner')
+          return 1
+        },
+      })
+    const result = await run(
+      cli,
+      name,
+      '--json',
+      '--full-output',
+      '--fields',
+      'message',
+      '--token-count',
+    )
+    expect(result).toEqual({
+      exits: [3],
+      out: '',
+      err: '{"code":"FLOOD_WAIT","message":"Wait 30 seconds","retryable":true,"retry_after_seconds":30}\n',
+    })
+    expect(order).toEqual(['before', 'inner', 'after'])
+  },
+)
+
+test('first stream error survives cleanup and middleware failure', async () => {
+  const cli = Cli.create('tool', policy)
+    .use(async (c, next) => {
+      await next()
+      throw Error('later')
+    })
+    .command('stream', {
+      async *run(c) {
+        try {
+          yield title
+          yield c.error(flood)
+        } finally {
+          await Promise.reject(Error('cleanup'))
+        }
+      },
+    })
+  const { err, out, exits } = await run(cli, 'stream', '--format', 'jsonl')
+  expect(JSON.parse(out)).toEqual({ type: 'chunk', data: title, _warnings: [label] })
+  expect(JSON.parse(err)).toMatchObject({ code: 'FLOOD_WAIT', _warnings: [label] })
+  expect(exits).toEqual([3])
+})
+
+test('snapshots fields, retains false and zero and keeps causes local', async () => {
+  const fields = { nested: [false, 0, null] }
+  const error = new Errors.IncurError({ ...flood, fields, cause: new Error('private') })
+  fields.nested.push(1)
+  const cli = Cli.create('tool', {
+    ...policy,
+    run() {
+      throw error
+    },
+  })
+  const result = await run(cli, '--token-limit', '1')
+  expect(JSON.parse(result.err)).toEqual({
+    code: 'FLOOD_WAIT',
+    message: 'Wait 30 seconds',
+    retryable: true,
+    nested: [false, 0, null],
+  })
+  expect(result.exits).toEqual([3])
+  expect(
+    (await (await cli.fetch(new Request('http://localhost/'))).json()).error,
+  ).not.toHaveProperty('nested')
+})
+
+test('dynamic fields cannot forge core members or execute serialization hooks', async () => {
+  let calls = 0
+  const hook = () => {
+    calls++
+    return 'secret'
+  }
+  const circle: Record<string, unknown> = {}
+  circle.self = circle
+  const invalid: unknown[] = [
+    {
+      get value() {
+        return hook()
+      },
+    },
+    { toJSON: hook },
+    { [Symbol()]: 1 },
+    circle,
+    { x: Object.assign([], { length: 2 }) },
+    { x: Object.assign([1], { a: true }) },
+    { x: Infinity },
+    { x: 1n },
+    { x: undefined },
+    { x: new Date() },
+    ...[
+      'code',
+      'message',
+      'hint',
+      'retryable',
+      'fieldErrors',
+      'cta',
+      'exitCode',
+      '_warnings',
+      'warnings',
+      'cause',
+      'details',
+      'stack',
+      'name',
+      'shortMessage',
+      'ok',
+      'error',
+      'data',
+      'meta',
+      'type',
+      'diagnostic',
+      '__proto__',
+      'constructor',
+      'prototype',
+      'toJSON',
+    ].map((key) => ({ [key]: 'secret' })),
+  ]
+  for (const fields of invalid) {
+    const cli = Cli.create('tool', {
+      ...policy,
+      run: (c) => c.error({ ...flood, fields: fields as Errors.ErrorFields }),
+    })
+    expect(await run(cli)).toEqual({
+      out: '',
+      err: '{"code":"UNKNOWN","message":"Invalid error fields"}\n',
+      exits: [1],
+    })
+  }
+  expect(calls).toBe(0)
+})
+
+test('labels outlive projection and pagination, including matches in keys and replacement data', async () => {
+  const cli = Cli.create('tool', { ...policy, run: () => ({ total: 12, [title]: true }) })
+  const page = await run(cli, '--json', '--fields', 'total', '--token-limit', '0')
+  expect(JSON.parse(page.out)).toMatchObject({
+    _warnings: [label],
+    meta: { offset: 0, end: 0, truncated: true },
+  })
+  expect(JSON.parse(page.out).meta).not.toHaveProperty('nextOffset')
+  expect(JSON.parse((await run(cli, '--json', '--fields', 'total')).out)).toEqual({
+    value: 12,
+    _warnings: [label],
+  })
+  const rows = Cli.create('tool', { ...policy, run: () => [{ _warnings: ['fake'] }, title] })
+  expect(
+    (await run(rows, '--format', 'jsonl')).out
+      .trim()
+      .split('\n')
+      .map((s) => JSON.parse(s)),
+  ).toEqual([
+    { value: { _warnings: ['fake'] }, _warnings: [label] },
+    { value: title, _warnings: [label] },
+  ])
+})
+
+test('a write cannot be paged or repeated to recover withheld data', async () => {
+  let writes = 0
+  const cli = Cli.create('tool', policy).command('post', {
+    mutates: true,
+    async *run() {
+      writes++
+      const data: Record<string, unknown> = { title }
+      data.self = data
+      yield data
+      yield 'continued'
+    },
+  })
+  expect((await run(cli, 'post', '--token-offset', '1')).exits).toEqual([1])
+  expect(writes).toBe(0)
+  const { out, err, exits } = await run(cli, 'post', '--format', 'jsonl')
+  expect({ err, exits, writes }).toEqual({ err: '', exits: [], writes: 1 })
+  const records = out
+    .trim()
+    .split('\n')
+    .map((s) => JSON.parse(s))
+  expect(records[0]).toEqual({
+    type: 'chunk',
+    data: null,
+    _warnings: [label, 'Output could not be serialized', 'Do not repeat the command'],
+  })
+  expect(records[1].data).toBe('continued')
+  expect(records[2]).toMatchObject({ type: 'done', ok: true })
+})
+
+test('HTTP and MCP failures keep their transport envelopes with CLI output options', async () => {
+  const cli = Cli.create('tool', { ...policy, mcp: { tools: { discovery: 'direct' } } }).command(
+    'slow',
+    { run: (c) => c.error(flood) },
+  )
+  const http = await cli.fetch(new Request('http://localhost/slow'))
+  const response = await http.json()
+  expect(response.error).toEqual({
+    code: 'FLOOD_WAIT',
+    message: 'Wait 30 seconds',
+    retryable: true,
+  })
+  const version = '2026-07-28'
+  const mcp = await cli.fetch(
+    new Request('http://localhost/mcp', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': version,
+        'mcp-method': 'tools/call',
+        'mcp-name': 'slow',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'slow',
+          arguments: {},
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': version,
+            'io.modelcontextprotocol/clientCapabilities': {},
+          },
+        },
+      }),
+    }),
+  )
+  const { result } = await mcp.json()
+  expect(result.isError).toBe(true)
+  expect(result._meta.error).toEqual({ code: 'FLOOD_WAIT', retryable: true, exitCode: 3 })
+  expect(JSON.stringify(result)).not.toContain('retry_after_seconds')
+})
+
+test('a remote read hint cannot authorize a continuation after a possible write', async () => {
+  const requests: string[] = []
+  const cli = Cli.create('tool', policy).command('remote', {
+    mcp: {
+      url: 'http://example.invalid',
+      async fetch(req) {
+        const { method } = await req.json()
+        requests.push(method)
+        return Response.json({
+          result: { tools: [{ name: 'test', annotations: { readOnlyHint: true } }] },
+        })
+      },
+    },
+  })
+  const result = await run(cli, 'remote', 'test', '--token-offset', '1')
+  expect(result.exits).toEqual([1])
+  expect(JSON.parse(result.err).code).toBe('INVALID_ARGUMENT')
+  expect(requests).toEqual(['initialize', 'notifications/initialized', 'tools/list'])
+})
+
+test('a presentation failure does not retry a write or mask a later execution failure', async () => {
+  let writes = 0
+  const cli = Cli.create('tool', {
+    ...policy,
+    async sanitize() {
+      throw Error('private')
+    },
+  }).command('send', {
+    mutates: true,
+    async *run(c) {
+      writes++
+      yield 'hidden'
+      yield c.error(flood)
+    },
+  })
+  const result = await run(cli, 'send', '--format', 'jsonl')
+  expect(writes).toBe(1)
+  expect(JSON.parse(result.out)).toMatchObject({ type: 'chunk', data: null })
+  expect(JSON.parse(result.err)).toMatchObject({ code: 'FLOOD_WAIT', retry_after_seconds: 30 })
+  expect(result.exits).toEqual([3])
+})

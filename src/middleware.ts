@@ -1,5 +1,6 @@
 import type { z } from 'zod'
 
+import type { ErrorOptions } from './Errors.js'
 import type * as Formatter from './Formatter.js'
 
 /** @internal Infers the output type of a vars schema, or `{}` if undefined. */
@@ -44,14 +45,7 @@ export type Context<
   /** Parsed environment variables from the CLI-level env schema. */
   env: InferEnv<env>
   /** Return an error result, short-circuiting the middleware chain. */
-  error: (options: {
-    code: string
-    cta?: CtaBlock | undefined
-    exitCode?: number | undefined
-    hint?: string | undefined
-    message: string
-    retryable?: boolean | undefined
-  }) => never
+  error: (options: ErrorOptions<CtaBlock>) => never
   /** The resolved output format (e.g. `'toon'`, `'json'`, `'jsonl'`). */
   format: Formatter.Format
   /** Whether the user explicitly passed `--format` or `--json`. */

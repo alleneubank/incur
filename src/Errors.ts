@@ -1,4 +1,37 @@
 import type { Cta } from './Cli.js'
+import { type reserved, snapshot } from './internal/fields.js'
+
+/** JSON data accepted in auxiliary error fields. */
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | JsonValue[]
+  | { [key: string]: JsonValue }
+/** Names reserved for the framework and serialization. */
+export type ReservedErrorKey = (typeof reserved)[number]
+/** Additional error members. Own constructor properties are rejected at runtime. */
+export type ErrorFields = Record<string, JsonValue> & {
+  [key in Exclude<ReservedErrorKey, 'constructor'>]?: never
+}
+/** A CLI error with a context-specific set of suggested commands. */
+export type ErrorOptions<cta = IncurError.CtaBlock> = {
+  /** Machine-readable error code. */
+  code: string
+  /** Short message safe to disclose. */
+  message: string
+  /** Actionable hint. */
+  hint?: string | undefined
+  /** Whether the operation may be retried. */
+  retryable?: boolean | undefined
+  /** Nonzero process status. */
+  exitCode?: number | undefined
+  /** Suggested commands. */
+  cta?: cta | undefined
+  /** Additional JSON members for CLI failures. */
+  fields?: ErrorFields | undefined
+}
 
 /** Base error with shortMessage, details from cause chain, and walk(). */
 export class BaseError extends Error {
@@ -48,13 +81,18 @@ export class IncurError extends BaseError {
   /** Process exit code. When set, `serve()` uses this instead of `1`. */
   exitCode: number | undefined
 
+  /** Auxiliary JSON members for CLI failures. */
+  declare fields?: ErrorFields | undefined
   constructor(options: IncurError.Options) {
-    super(options.message, options.cause ? { cause: options.cause } : undefined)
+    super(options.message, options.cause instanceof Error ? { cause: options.cause } : undefined)
+    if (options.cause !== undefined && !(options.cause instanceof Error)) this.cause = options.cause
     this.code = options.code
     this.cta = options.cta
     this.hint = options.hint
     this.retryable = options.retryable ?? false
     this.exitCode = options.exitCode
+    const fields = snapshot(options)
+    if (fields) this.fields = fields
   }
 }
 
@@ -68,21 +106,9 @@ export declare namespace IncurError {
   }
 
   /** Options for constructing a IncurError. */
-  type Options = {
-    /** Machine-readable error code. */
-    code: string
-    /** Suggested commands to run next, rendered like the `cta` of `c.error()`. */
-    cta?: CtaBlock | undefined
-    /** Human-readable error message. */
-    message: string
-    /** Actionable hint for the user. */
-    hint?: string | undefined
-    /** Whether the operation can be retried. Defaults to `false`. */
-    retryable?: boolean | undefined
-    /** Process exit code. When set, `serve()` uses this instead of `1`. */
-    exitCode?: number | undefined
-    /** The underlying cause. */
-    cause?: Error | undefined
+  type Options = ErrorOptions & {
+    /** Underlying failure retained for local diagnosis. */
+    cause?: unknown
   }
 }
 

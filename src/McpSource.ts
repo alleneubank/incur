@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import type * as Fetch from './Fetch.js'
+import { remoteTools } from './internal/continuation.js'
 import type * as Mcp from './Mcp.js'
 import * as Openapi from './Openapi.js'
 
@@ -120,6 +121,7 @@ export function generateCommands(resolved: Resolved): Map<string, GeneratedEntry
     })
   }
 
+  for (const command of commands.values()) remoteTools.add(command)
   return commands
 }
 

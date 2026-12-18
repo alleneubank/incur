@@ -40,6 +40,7 @@
 
 ## Binary Build Conventions
 
+- **Preserve application argv** — for Bun 1.4.4 scripts pass a constant launcher `--` before all application tokens. Node scripts and compiled Bun executables receive the application tokens directly. Verify exact delivery before testing separator behavior, including completion hooks.
 - **Compile through a wrapper** — Bun treats a CLI default export with `fetch` as a server, so standalone builds import the entry through a side-effect-only wrapper.
 - **Keep release sets coherent** — remove stale managed artifacts before publishing a completed build while preserving unrelated output files.
 - **Mark generated installers** — replace or clean `install.sh` and `install.ps1` only when their Incur marker is present; reject collisions with unmanaged files.

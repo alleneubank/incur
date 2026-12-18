@@ -14,3 +14,15 @@ export function stringify(value: unknown, space?: number): string {
 export function normalize(value: unknown): unknown {
   return JSON.parse(stringify(value))
 }
+
+/** JSON output interprets standalone object and array strings as data. */
+export function interpret(value: unknown): unknown {
+  if (typeof value !== 'string') return value
+  const first = value.trimStart()[0]
+  if (first !== '{' && first !== '[') return value
+  try {
+    return JSON.parse(value)
+  } catch {
+    return value
+  }
+}

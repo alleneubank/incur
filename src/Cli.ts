@@ -9,7 +9,7 @@ import { z } from 'zod'
 import * as Binary from './Binary.js'
 import { getEffectiveOptionsSchema as getCommandOptionsSchema } from './CommandOptions.js'
 import * as Completions from './Completions.js'
-import type { FieldError } from './Errors.js'
+import type { ErrorOptions, FieldError } from './Errors.js'
 import { IncurError, ParseError, ValidationError } from './Errors.js'
 import * as Fetch from './Fetch.js'
 import * as Filter from './Filter.js'
@@ -24,11 +24,17 @@ import {
   shells,
 } from './internal/command.js'
 import * as Command from './internal/command.js'
+import { unwind } from './internal/continuation.js'
 import { formatCtaBlock, type FormattedCta, type FormattedCtaBlock } from './internal/cta.js'
+import { delivery } from './internal/delivery.js'
 import * as FsCommands from './internal/fsCommands.js'
 import { isPlainObject, isRecord, suggest, toKebab } from './internal/helpers.js'
+import { formatHumanError, formatHumanCta, mergeFormattedCtas } from './internal/human.js'
+import { invocation } from './internal/invocation.js'
 import * as Json from './internal/json.js'
+import { completionWords } from './internal/parser.js'
 import { detectRunner } from './internal/pm.js'
+import { presentation, type Completion } from './internal/presentation.js'
 import type { OneOf } from './internal/types.js'
 import * as Update from './internal/update.js'
 import * as Yaml from './internal/yaml.js'
@@ -326,6 +332,15 @@ export function create(
     resourceTemplates: [] as Mcp.ResourceTemplate[],
   }
   const pending: Promise<void>[] = []
+  const literal = def.operands === 'literal'
+  const json = def.errors?.format === 'json'
+  const final = def.warnings === 'final'
+  const settled = json || final
+  function enqueue(work: Promise<void>) {
+    // Resolution starts at definition time. Keep the original rejection for every transport.
+    if (literal || settled) void work.catch(() => {})
+    pending.push(work)
+  }
   const mcpSource = isMcpSource(def.mcp) ? def.mcp : undefined
   const mcpServer = mcpServerConfig(def.mcp)
   // Remote MCP groups resolve on first use, keyed by their command name.
@@ -345,7 +360,7 @@ export function create(
     : undefined
 
   if (mcpSource) {
-    pending.push(
+    enqueue(
       (async () => {
         const resolved = await McpSource.resolve(mcpSource)
         const generated = McpSource.generateCommands(resolved)
@@ -355,7 +370,7 @@ export function create(
   }
 
   if (def.openapi && rootFetch) {
-    pending.push(
+    enqueue(
       (async () => {
         const spec = await Openapi.resolve(def.openapi, { baseUrl: rootFetchBaseUrl })
         const generated = await Openapi.generateCommands(spec, rootFetch, {
@@ -402,7 +417,7 @@ export function create(
           const fetch = resolveFetch(def.fetch)
           // OpenAPI + fetch → generate typed command group (async, resolved before serve)
           if (def.openapi) {
-            pending.push(
+            enqueue(
               (async () => {
                 const spec = await Openapi.resolve(def.openapi, {
                   baseUrl: fetchBaseUrl(def.fetch),
@@ -464,7 +479,7 @@ export function create(
               ...(subMiddlewares?.length ? { middlewares: subMiddlewares } : undefined),
             } as InternalGroup)
       if (subPending?.length)
-        pending.push(
+        enqueue(
           Promise.all(subPending).then(() => {
             assertNoGlobalOptionConflicts(sub.name, entry, toGlobals.get(cli))
           }),
@@ -514,7 +529,7 @@ export function create(
 
     fs(directory?: URL) {
       const manifest = FsCommands.consumeManifest()
-      pending.push(
+      enqueue(
         (async () => {
           const routes = manifest
             ? await FsCommands.loadManifest(manifest)
@@ -552,60 +567,105 @@ export function create(
     },
 
     async serve(argv = process.argv.slice(2), serveOptions: serve.Options = {}) {
-      const owner = delivery(serveOptions)
-      if (await Binary.handleArgv(argv)) return
-      if (pending.length > 0) {
-        try {
-          await Promise.all(pending)
-        } catch (err) {
-          // Surface plugin resolution failures as structured errors before serving.
-          const code = err instanceof IncurError ? err.code : 'PLUGIN_RESOLUTION_FAILED'
-          // Use shortMessage to avoid the "Details: ..." suffix that BaseError appends.
-          const message =
-            err instanceof IncurError
-              ? err.shortMessage
-              : err instanceof Error
-                ? err.message
-                : String(err)
-          const { format: formatFlag, formatExplicit } = extractBuiltinFlags(argv)
-          const format = formatExplicit ? formatFlag : 'toon'
-          const output = Formatter.format({ code, message }, format, {
-            pretty: owner.tty,
-          })
-          owner.event({ type: 'stderr', text: output.endsWith('\n') ? output : `${output}\n` })
-          owner.event({ type: 'exit', code: 1 })
+      const input = invocation(argv, literal)
+      const owner = delivery(serveOptions, settled, json)
+      const { head, hook } = input
+      const mode = settled
+        ? presentation(name, owner.tty, { json, final, sanitize: def.sanitize }, owner.chunks)
+        : undefined
+      let result: Completion | undefined
+      let startup = true
+      try {
+        if (hook?.type === 'empty') {
+          const text = Completions.format(hook.shell, [])
+          if (text) owner.event({ type: 'stdout', text })
+          result = { type: 'protocol' }
+        } else {
+          if (!hook) {
+            if (literal && head[0] === Binary.applyFlag && (head.length !== 2 || input.separated))
+              throw new ParseError({ message: 'Invalid ' + Binary.applyFlag + ' arguments.' })
+            if (await Binary.handleArgv(head)) result = { type: 'handoff' }
+          }
+          if (!result) {
+            const load = async (command?: string) => {
+              try {
+                await (command === undefined ? loadAll() : lazy.get(command)?.())
+              } catch (error) {
+                if (!literal && !settled) throw error
+                throw sourceError(error, literal || settled)
+              }
+            }
+            if (pending.length)
+              try {
+                await Promise.all(pending)
+              } catch (error) {
+                throw sourceError(error, literal || settled)
+              }
+            startup = false
+            result = await serveImpl(name, commands, head, {
+              env: serveOptions.env,
+              event: owner.event,
+              tty: owner.tty,
+              startOutput: owner.startOutput,
+              input,
+              mode,
+              load,
+              aliases: def.aliases,
+              banner: def.banner,
+              config: def.config,
+              description: def.description,
+              envSchema: def.env,
+              format: def.format,
+              features,
+              globals: toGlobals.get(cli),
+              mcp: mcpServerEnabled ? mcpServer : false,
+              middlewares,
+              outputPolicy: def.outputPolicy,
+              package: def.package,
+              rootCommand: rootDef,
+              rootFetch,
+              sanitize: def.sanitize,
+              sync: def.sync,
+              update: def.update,
+              vars: def.vars,
+              version,
+            })
+          }
+        }
+      } catch (error) {
+        if (!literal && !settled && (!startup || head[0] === Binary.applyFlag)) throw error
+        if (startup && !json) {
+          let format: Formatter.Format = 'toon'
+          try {
+            format = extractBuiltinFlags(head).format
+          } catch (invalid) {
+            if (!literal && !settled) throw invalid
+          }
+          if (mode) Object.assign(mode.view, { format, human: false })
+          else {
+            const code = error instanceof IncurError ? error.code : 'UNKNOWN'
+            const message = error instanceof IncurError ? error.shortMessage : errorMessage(error)
+            const output = Formatter.format({ code, message }, format, { pretty: owner.tty })
+            owner.event({ type: 'stderr', text: output.endsWith('\n') ? output : output + '\n' })
+            owner.event({ type: 'exit', code: 1 })
+            return
+          }
+        }
+        result = Command.fromError(error)
+        if (!mode) {
+          owner.event({ type: 'stderr', text: Formatter.format(result.error, 'toon') + '\n' })
+          owner.event({ type: 'exit', code: result.exitCode ?? 1 })
           return
         }
       }
-      const globalsDesc = toGlobals.get(cli)
-      return serveImpl(name, commands, argv, {
-        env: serveOptions.env,
-        ...owner,
-        load: (command) => (command === undefined ? loadAll() : lazy.get(command)?.()),
-        aliases: def.aliases,
-        banner: def.banner,
-        config: def.config,
-        description: def.description,
-        envSchema: def.env,
-        format: def.format,
-        features,
-        globals: globalsDesc,
-        mcp: mcpServerEnabled ? mcpServer : false,
-        middlewares,
-        outputPolicy: def.outputPolicy,
-        package: def.package,
-        rootCommand: rootDef,
-        rootFetch,
-        sanitize: def.sanitize,
-        sync: def.sync,
-        update: def.update,
-        vars: def.vars,
-        version,
-      })
+      if (mode) {
+        const { text, notices } = owner.staged()
+        await owner.finish(await mode.finish(result ?? { type: 'text' }, text, notices))
+      }
     },
 
     plugin(pluginName: string, plugin: Plugin): any {
-      pending.push(
+      enqueue(
         (async () => {
           let sub: Cli
           try {
@@ -718,6 +778,12 @@ export declare namespace create {
     vars extends z.ZodObject<any> | undefined = undefined,
     globals extends z.ZodObject<any> | undefined = undefined,
   > = {
+    /** Treat arguments following the first bare -- as literal operands throughout CLI dispatch. */
+    operands?: 'literal' | undefined
+    /** Emit one compact JSON record on stderr for each failed CLI invocation. */
+    errors?: { format: 'json' } | undefined
+    /** Scan full CLI results and keep warnings on the final presentation. */
+    warnings?: 'final' | undefined
     /** Map of option names to single-char aliases. */
     alias?: options extends z.ZodObject<any>
       ? Partial<Record<keyof z.output<options>, string>>
@@ -819,14 +885,7 @@ export declare namespace create {
           /** Parsed environment variables. */
           env: InferOutput<env>
           /** Return an error result with optional CTAs. */
-          error: (options: {
-            code: string
-            cta?: CtaBlock | undefined
-            exitCode?: number | undefined
-            hint?: string | undefined
-            message: string
-            retryable?: boolean | undefined
-          }) => never
+          error: (options: ErrorOptions<CtaBlock>) => never
           /** The resolved output format (e.g. `'toon'`, `'json'`, `'jsonl'`). */
           format: Formatter.Format
           /** Whether the user explicitly passed `--format` or `--json`. */
@@ -977,50 +1036,17 @@ export declare namespace serve {
   }
 }
 
-/**
- * @internal A reader that stops early (`cli … | head -1`) closes stdout mid-write. That is its choice,
- * not a failure, so the CLI exits quietly instead of crashing on an unhandled EPIPE.
- */
-function exitOnClosedStdout(error: NodeJS.ErrnoException) {
-  if (error.code !== 'EPIPE') throw error
-  process.exit(0)
-}
-
-type DeliveryEvent =
-  | { type: 'stdout' | 'stderr' | 'notice'; text: string }
-  | { type: 'exit'; code: number }
-
-function delivery(options: serve.Options) {
-  const stdout = options.stdout ?? ((s: string) => process.stdout.write(s))
-  const stderr = options.stderr ?? ((s: string) => process.stderr.write(s))
-  const exit = options.exit ?? ((code: number) => process.exit(code))
-
-  return {
-    tty: process.stdout.isTTY === true,
-    startOutput() {
-      if (
-        options.stdout === undefined &&
-        !process.stdout.listeners('error').includes(exitOnClosedStdout)
-      )
-        process.stdout.on('error', exitOnClosedStdout)
-    },
-    event(event: DeliveryEvent) {
-      switch (event.type) {
-        case 'stdout':
-          stdout(event.text)
-          break
-        case 'stderr':
-          stderr(event.text)
-          break
-        case 'notice':
-          process.stderr.write(event.text)
-          break
-        case 'exit':
-          exit(event.code)
-          break
-      }
-    },
-  }
+function sourceError(error: unknown, selected = true) {
+  if (
+    selected &&
+    error instanceof IncurError &&
+    error.code === 'PLUGIN_RESOLUTION_FAILED' &&
+    error.cause instanceof IncurError
+  )
+    return error.cause
+  return error instanceof IncurError
+    ? error
+    : new IncurError({ code: 'PLUGIN_RESOLUTION_FAILED', message: errorMessage(error) })
 }
 
 /** @internal Shared serve implementation for both router and leaf CLIs. */
@@ -1030,8 +1056,10 @@ async function serveImpl(
   commands: Map<string, CommandEntry>,
   argv: string[],
   options: serveImpl.Options,
-) {
-  const { tty, event } = options
+): Promise<Completion | undefined> {
+  const { tty, event, input, mode } = options
+  const { literal, hook } = input
+  const progress = (text: string) => event({ type: 'progress', text })
   const stdout = (text: string) => event({ type: 'stdout', text })
   const stderr = (text: string) => event({ type: 'stderr', text })
   const exit = (code: number) => event({ type: 'exit', code })
@@ -1081,22 +1109,34 @@ async function serveImpl(
   }
 
   // COMPLETE: dynamic shell completions (called by shell hook at tab-press)
-  const completeShell = process.env.COMPLETE as Shell | undefined
+  const completeShell = literal ? hook?.shell : (process.env.COMPLETE as Shell | undefined)
   if (completeShell) {
     // Remove separator `--` from argv
-    const sepIdx = argv.indexOf('--')
-    const words = sepIdx !== -1 ? argv.slice(sepIdx + 1) : argv
+    const sepIdx = literal ? -1 : argv.indexOf('--')
+    const words = hook
+      ? hook.type === 'query'
+        ? [...hook.prefix, hook.partial]
+        : []
+      : sepIdx !== -1
+        ? argv.slice(sepIdx + 1)
+        : argv
     if (words.length === 0) {
       // Registration mode: print shell hook script for primary name + aliases
       const names = [name, ...(options.aliases ?? [])]
       stdout(names.map((n) => Completions.register(completeShell, n)).join('\n'))
     } else {
-      const index = Number(process.env._COMPLETE_INDEX ?? words.length - 1)
+      const index = literal
+        ? words.length - 1
+        : Number(process.env._COMPLETE_INDEX ?? words.length - 1)
       // Read the words before the cursor like dispatch does, without built-in and global flags
       // or their values. The word at the cursor may be a partial value, so it is not parsed.
       const before = (() => {
         try {
-          const { rest } = extractBuiltinFlags(words.slice(0, index), { configFlag })
+          const { rest } = extractBuiltinFlags(words.slice(0, index), {
+            configFlag,
+            literal,
+            update: literal ? updateEnabled : true,
+          })
           // A trailing `--version` is read as the built-in flag, but it may be a command option
           // whose value is the word at the cursor
           if (words[index - 1] === '--version') rest.push('--version')
@@ -1104,26 +1144,58 @@ async function serveImpl(
           if (!options.globals) return rest
           // Drop globals and their values
           const { alias, schema } = options.globals
+          if (literal) return completionWords(rest, schema, alias)
           return Parser.parseGlobals(rest, schema, alias, { validate: false }).rest
         } catch {
           // A flag before the cursor has an invalid value, or the cursor is at its missing value
           return undefined
         }
       })()
-      // Groups named before the cursor load so their commands complete; root completion needs none.
-      for (const word of before ?? words.slice(0, index)) await options.load?.(word)
+      if (
+        literal &&
+        (!before || (before[0]?.startsWith('-') && before.length > 1 && !options.rootCommand))
+      ) {
+        const text = Completions.format(completeShell, [])
+        if (text) stdout(text)
+        return { type: 'protocol' }
+      }
+      let scope = commands
+      let leaf = options.rootCommand
+      let depth = 0
+      if (literal) {
+        for (const word of before!) {
+          const raw = scope.get(word)
+          if (!raw) break
+          const entry = resolveAlias(scope, raw)
+          depth++
+          if (!isGroup(entry)) {
+            scope = new Map()
+            leaf = isFetchGateway(entry) ? undefined : entry
+            break
+          }
+          if (depth === 1) await options.load?.(word)
+          scope = entry.commands
+          leaf = entry.root
+        }
+      } else for (const word of before ?? words.slice(0, index)) await options.load?.(word)
+      const previous = before?.at(-1)
+      const query = previous?.startsWith('-')
+        ? [previous, words[index] ?? '']
+        : [words[index] ?? '']
       const candidates = Completions.complete(
-        commands,
-        options.rootCommand,
-        before ? [...before, ...words.slice(index)] : words,
-        before?.length ?? index,
+        scope,
+        literal && leaf ? { ...leaf, options: getCommandOptionsSchema(leaf) } : leaf,
+        literal ? query : before ? [...before, ...words.slice(index)] : words,
+        literal ? query.length - 1 : (before?.length ?? index),
         options.globals
           ? { schema: options.globals.schema, alias: options.globals.alias }
           : undefined,
       )
       // Add built-in commands (completions, mcp, skills) to completions
       const current = words[index] ?? ''
-      const nonFlags = before?.filter((w) => !w.startsWith('-'))
+      const nonFlags = literal
+        ? ['', ...before!.filter((w) => !w.startsWith('-'))]
+        : before?.filter((w) => !w.startsWith('-'))
       if (nonFlags && nonFlags.length <= 1) {
         for (const b of builtins) {
           if (b.name.startsWith(current) && !candidates.some((c) => c.value === b.name))
@@ -1157,19 +1229,22 @@ async function serveImpl(
           for (const value of flag.split(', ').map((f) => f.split(' ')[0]!))
             if (value.startsWith(current) && !candidates.some((c) => c.value === value))
               candidates.push({ value, description: desc })
+      mode?.scan(candidates)
       const out = Completions.format(completeShell, candidates)
       if (out) stdout(out)
     }
-    return
+    return { type: 'protocol' }
   }
 
   let builtinFlags: ReturnType<typeof extractBuiltinFlags>
   try {
-    builtinFlags = extractBuiltinFlags(argv, { configFlag, update: updateEnabled })
+    builtinFlags = extractBuiltinFlags(argv, { configFlag, update: updateEnabled, literal })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    if (human) writelnErr(formatHumanError({ code: 'UNKNOWN', message }))
-    else writelnErr(formatOutput({ code: 'UNKNOWN', message }, 'toon'))
+    const code = error instanceof MissingValue ? 'INVALID_ARGUMENT' : 'UNKNOWN'
+    if (mode) return Command.failure({ code, message })
+    if (human) writelnErr(formatHumanError({ code, message }))
+    else writelnErr(formatOutput({ code, message }, 'toon'))
     exit(1)
     return
   }
@@ -1194,6 +1269,18 @@ async function serveImpl(
     rest,
   } = builtinFlags
   human = tty && !formatExplicit
+  if (mode)
+    Object.assign(mode.view, {
+      human,
+      displayName,
+      format: formatFlag,
+      formatExplicit,
+      fullOutput,
+      filterPaths,
+      tokenLimit,
+      tokenOffset,
+      tokenCount,
+    })
   const updateOptions = {
     ...(typeof options.update === 'object' ? options.update : undefined),
     binary: Binary.target !== undefined,
@@ -1223,6 +1310,7 @@ async function serveImpl(
 
   /** Reports an error raised before a command resolves, like command option errors, and exits. */
   function reportError(error: unknown) {
+    if (mode) throw error
     const output = {
       code:
         error instanceof ValidationError
@@ -1243,6 +1331,37 @@ async function serveImpl(
   let filtered = parseGlobalOptions(false, {})
   if (!filtered) return
 
+  function unused(): never {
+    throw new ParseError({ message: 'Arguments after -- need a command' })
+  }
+  const info = help || (version && options.version)
+  if (literal && info && !help) {
+    writeln(options.version!)
+    return
+  }
+  if (
+    literal &&
+    !info &&
+    (update || updateCheck || (mcpFlag && mcpEnabled)) &&
+    filtered.some((token) => token.startsWith('-'))
+  )
+    throw new ParseError({ message: 'Unexpected flag for built-in action' })
+  if (input.count && !info) {
+    const builtin = builtins.some((b) => builtinIdx(filtered!, name, commands, b.name) !== -1)
+    if (
+      updateCheck ||
+      update ||
+      (mcpFlag && mcpEnabled) ||
+      llms ||
+      llmsFull ||
+      builtinFlags.schema ||
+      (filtered[0] === 'schema' && !commands.has('schema')) ||
+      builtin
+    )
+      unused()
+    if (!filtered.length && !options.rootCommand?.args && !options.rootFetch) unused()
+  }
+
   // Load deferred groups only when this invocation can reach them: by name, or through tree-wide modes.
   if (options.load) {
     const first = filtered[0]
@@ -1251,22 +1370,31 @@ async function serveImpl(
       ((llms || llmsFull) && first === undefined) ||
       first === name ||
       (first !== undefined && findBuiltin(first) !== undefined)
-    if (all) await options.load()
+    if (all && !input.count) await options.load()
     else if (first !== undefined) await options.load(first)
   }
 
-  if (updateCheck) {
-    if (options.update !== false)
+  if (updateCheck && !(literal && help)) {
+    if (options.update !== false) {
+      mode?.mutate()
       try {
         await Update.refresh(name, updateOptions)
-      } catch {}
+      } catch (error) {
+        if (mode || literal) throw error
+      }
+    }
     return
   }
 
   // --help takes precedence over --update.
   if (update && !help) {
+    mode?.mutate()
+    let applied = false
     try {
       const result = await Update.install(name, updateOptions)
+      applied = true
+      if (mode && (!human || tokenCount || tokenLimit != null || fullOutput))
+        return { type: 'builtin', data: result }
       if (human) {
         const lines = [
           result.deferred ? `✓ Update staged for ${result.name}` : `✓ Updated ${result.name}`,
@@ -1276,10 +1404,12 @@ async function serveImpl(
         writeln(lines.join('\n'))
       } else writeln(formatOutput(result, formatFlag))
     } catch (error) {
+      if (mode && applied) return { type: 'withheld' }
       const output = {
         code: 'UPDATE_FAILED',
         message: error instanceof Error ? error.message : String(error),
       }
+      if (mode) return Command.failure(output)
       if (human) writelnErr(formatHumanError(output))
       else writelnErr(formatOutput(output, formatFlag))
       exit(1)
@@ -1292,14 +1422,14 @@ async function serveImpl(
   // Runs after global parsing so `filtered` no longer carries global flags.
   let schema = builtinFlags.schema
   let schemaPositional = false
-  if (!schema && filtered[0] === 'schema') {
+  if (!schema && filtered[0] === 'schema' && !(literal && commands.has('schema'))) {
     schema = true
     schemaPositional = true
     filtered = filtered.slice(1)
   }
 
   // --mcp: start as MCP stdio server
-  if (mcpFlag && mcpEnabled) {
+  if (mcpFlag && mcpEnabled && !(literal && help)) {
     try {
       // Globals passed to the server apply to every call. Only those are validated: a required
       // global may still come with each call.
@@ -1340,7 +1470,7 @@ async function serveImpl(
       // An invalid global or config file stops the server before it connects
       reportError(error)
     }
-    return
+    return { type: 'handoff' }
   }
 
   // Skills staleness check (skip for built-in commands)
@@ -1362,7 +1492,7 @@ async function serveImpl(
       const project = { global: false }
       const scope = SyncSkills.hasInstalledSkills(name, project) ? project : {}
       const stored = SyncSkills.readHash(name, scope)
-      if (stored && SyncSkills.hasInstalledSkills(name, scope)) {
+      if (!input.count && stored && SyncSkills.hasInstalledSkills(name, scope)) {
         // The stored hash covers every command, deferred groups included.
         await options.load?.()
         const groups = new Map<string, string>()
@@ -1409,10 +1539,12 @@ async function serveImpl(
     }
   }
 
-  if (llms || llmsFull) {
+  if ((llms || llmsFull) && !(literal && help)) {
     // `--token-count` measures the manifest instead of printing it, as it does for command output.
-    const writeManifest = (text: string) =>
+    const writeManifest = (text: string) => {
+      if (tokenCount) mode?.scan(text)
       writeln(tokenCount ? String(estimateTokenCount(text)) : text)
+    }
     // Scope to a subtree if command tokens are provided
     let scopedCommands = commands
     const prefix: string[] = []
@@ -1451,12 +1583,9 @@ async function serveImpl(
         writeManifest(Skill.generate(scopedName, cmds, groups))
         return
       }
-      writeManifest(
-        formatOutput(
-          buildManifest(scopedCommands, prefix, options.globals?.schema, scopedRoot),
-          formatFlag,
-        ),
-      )
+      const manifest = buildManifest(scopedCommands, prefix, options.globals?.schema, scopedRoot)
+      if (mode) return { type: 'builtin', data: manifest }
+      writeManifest(formatOutput(manifest, formatFlag))
       return
     }
 
@@ -1467,12 +1596,9 @@ async function serveImpl(
       writeManifest(Skill.index(scopedName, cmds, scopedDescription))
       return
     }
-    writeManifest(
-      formatOutput(
-        buildIndexManifest(scopedCommands, prefix, options.globals?.schema, scopedRoot),
-        formatFlag,
-      ),
-    )
+    const manifest = buildIndexManifest(scopedCommands, prefix, options.globals?.schema, scopedRoot)
+    if (mode) return { type: 'builtin', data: manifest }
+    writeManifest(formatOutput(manifest, formatFlag))
     return
   }
 
@@ -1493,6 +1619,11 @@ async function serveImpl(
       return
     }
     if (!shells.includes(shell as any)) {
+      if (mode)
+        return Command.failure({
+          code: 'INVALID_SHELL',
+          message: "Unknown shell '" + shell + "'. Supported: " + shells.join(', '),
+        })
       writeln(
         formatHumanError({
           code: 'INVALID_SHELL',
@@ -1504,7 +1635,7 @@ async function serveImpl(
     }
     const names = [name, ...(options.aliases ?? [])]
     writeln(names.map((n) => Completions.register(shell as Shell, n)).join('\n'))
-    return
+    return { type: 'protocol' }
   }
 
   // skills add: generate skill files and install via `<pm>x skills add` (only when sync is configured)
@@ -1532,6 +1663,7 @@ async function serveImpl(
         description: ctaCommands.length === 1 ? 'Suggested command:' : 'Suggested commands:',
         commands: ctaCommands,
       }
+      if (mode) return { ...Command.failure({ code: 'COMMAND_NOT_FOUND', message }), expanded: cta }
       if (human) {
         writelnErr(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
         writelnErr(formatHumanCta(cta))
@@ -1577,6 +1709,7 @@ async function serveImpl(
         )
         writeln(lines.join('\n'))
       } catch (err) {
+        if (mode) return Command.failure({ code: 'LIST_SKILLS_FAILED', message: errorMessage(err) })
         writeln(
           formatOutput(
             {
@@ -1595,6 +1728,8 @@ async function serveImpl(
       return
     }
     const rest = filtered.slice(skillsIdx + 2)
+    if (literal) Parser.parse(rest, { options: findBuiltinSubcommand(builtin, 'add')!.options })
+    mode?.mutate()
     const depthArg = rest.indexOf('--depth')
     const depthEq = rest.find((t) => t.startsWith('--depth='))
     const depth =
@@ -1604,9 +1739,10 @@ async function serveImpl(
           ? Number(depthEq.split('=')[1])
           : (sync?.depth ?? 1)
     const global = rest.includes('--no-global') ? false : undefined
+    let applied = false
     try {
       // Progress and the summary are for people; an explicit format prints only the result.
-      if (!formatExplicit) stdout('Syncing...')
+      if (!formatExplicit) progress('Syncing...')
       const result = await SyncSkills.sync(name, commands, {
         command: sync?.command,
         contextRules: sync?.contextRules,
@@ -1618,6 +1754,7 @@ async function serveImpl(
         rootCommand: options.rootCommand,
         skills: sync?.skills,
       })
+      applied = true
       const lines: string[] = []
       const skillLabel = (s: (typeof result.skills)[number]) => s.name
       const maxLen = Math.max(...result.skills.map((s) => skillLabel(s).length))
@@ -1645,16 +1782,19 @@ async function serveImpl(
       lines.push('')
       lines.push(`Run \`${name} --help\` to see the full command reference.`)
       if (!formatExplicit) {
-        stdout('\r\x1b[K')
+        progress('\r\x1b[K')
         writeln(lines.join('\n'))
       }
-      if (fullOutput || formatExplicit) {
+      if (fullOutput || formatExplicit || (mode && (tokenCount || tokenLimit != null))) {
         const output: Record<string, unknown> = { skills: result.paths }
         if (body) output.body = body
         if (fullOutput && result.agents.length > 0) output.agents = result.agents
+        if (mode) return { type: 'builtin', data: output }
         writeln(formatOutput(output, formatExplicit ? formatFlag : 'toon'))
       }
     } catch (err) {
+      if (mode && applied) return { type: 'withheld' }
+      if (mode) return Command.failure({ code: 'SYNC_SKILLS_FAILED', message: errorMessage(err) })
       writeln(
         formatOutput(
           { code: 'SYNC_SKILLS_FAILED', message: err instanceof Error ? err.message : String(err) },
@@ -1688,6 +1828,7 @@ async function serveImpl(
         description: ctaCommands.length === 1 ? 'Suggested command:' : 'Suggested commands:',
         commands: ctaCommands,
       }
+      if (mode) return { ...Command.failure({ code: 'COMMAND_NOT_FOUND', message }), expanded: cta }
       if (human) {
         writelnErr(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
         writelnErr(formatHumanCta(cta))
@@ -1705,6 +1846,14 @@ async function serveImpl(
     }
     if (sub!.name === 'doctor') {
       const result = await runMcpDoctor(name, commands, options)
+      if (mode && !result.ok)
+        return {
+          ...Command.failure(
+            result.errors[0] ?? { code: 'MCP_DOCTOR_FAILED', message: 'MCP doctor failed' },
+          ),
+          diagnostic: result,
+        }
+      if (mode) return { type: 'builtin', data: result }
       writeln(formatOutput(result, formatExplicit ? formatFlag : 'toon'))
       if (!result.ok) exit(1)
       return
@@ -1720,10 +1869,18 @@ async function serveImpl(
       const token = rest[i]!
       const eq = token.indexOf('=')
       const flag = eq === -1 ? token : token.slice(0, eq)
-      if (flag !== '--command' && flag !== '-c' && flag !== '--agent') continue
+      if (flag !== '--command' && flag !== '-c' && flag !== '--agent') {
+        if (literal && token !== '--no-global')
+          throw new ParseError({ message: 'Unexpected argument for mcp add' })
+        continue
+      }
       const value = eq === -1 ? rest[++i] : token.slice(eq + 1)
       if (value === undefined || !value.trim() || (value.startsWith('-') && value.length > 1)) {
-        const error = { code: 'UNKNOWN', message: `Missing value for flag: ${flag}` }
+        const error = {
+          code: literal ? 'INVALID_ARGUMENT' : 'UNKNOWN',
+          message: `Missing value for flag: ${flag}`,
+        }
+        if (mode) return Command.failure(error)
         if (human) writelnErr(formatHumanError(error))
         else writelnErr(formatOutput(error, formatExplicit ? formatFlag : 'toon'))
         exit(1)
@@ -1733,10 +1890,12 @@ async function serveImpl(
       else command = value
     }
 
+    mode?.mutate()
+    let applied = false
     try {
       const mcpName = mcpServer?.name ?? name
       // Progress and the summary are for people; an explicit format prints only the result.
-      if (!formatExplicit) stdout('Registering MCP server...')
+      if (!formatExplicit) progress('Registering MCP server...')
       const result = await SyncMcp.register(mcpName, {
         ...(mcpName === name ? undefined : { cli: name }),
         command,
@@ -1746,8 +1905,9 @@ async function serveImpl(
           ? { package: options.package, version: options.version }
           : undefined),
       })
+      applied = true
       if (!formatExplicit) {
-        stdout('\r\x1b[K')
+        progress('\r\x1b[K')
         const lines: string[] = []
         lines.push(`✓ Registered ${mcpName} as MCP server`)
         if (result.agents.length > 0) lines.push(`  Agents: ${result.agents.join(', ')}`)
@@ -1761,6 +1921,11 @@ async function serveImpl(
         }
         writeln(lines.join('\n'))
       }
+      if (mode && (fullOutput || formatExplicit || tokenCount || tokenLimit != null))
+        return {
+          type: 'builtin',
+          data: { name: mcpName, command: result.command, agents: result.agents },
+        }
       if (fullOutput || formatExplicit)
         writeln(
           formatOutput(
@@ -1769,6 +1934,8 @@ async function serveImpl(
           ),
         )
     } catch (err) {
+      if (mode && applied) return { type: 'withheld' }
+      if (mode) return Command.failure({ code: 'MCP_ADD_FAILED', message: errorMessage(err) })
       writeln(
         formatOutput(
           { code: 'MCP_ADD_FAILED', message: err instanceof Error ? err.message : String(err) },
@@ -1792,6 +1959,7 @@ async function serveImpl(
   if (filtered.length === 0) {
     if (
       options.rootCommand &&
+      !input.count &&
       human &&
       options.rootCommand.args &&
       hasRequiredArgs(options.rootCommand.args)
@@ -1996,11 +2164,21 @@ async function serveImpl(
       const parent = resolved.path ? `${name} ${resolved.path}` : name
       const suggestion = suggest(resolved.error, resolved.commands.keys())
       const didYouMean = suggestion ? ` Did you mean '${suggestion}'?` : ''
+      if (mode)
+        return Command.failure({
+          code: 'COMMAND_NOT_FOUND',
+          message: "'" + resolved.error + "' is not a command for '" + parent + "'." + didYouMean,
+        })
       writelnErr(`Error: '${resolved.error}' is not a command for '${parent}'.${didYouMean}`)
       exit(1)
       return
     }
     if ('fetchGateway' in resolved) {
+      if (mode)
+        return Command.failure({
+          code: 'INVALID_ARGUMENT',
+          message: '--schema is not supported for fetch commands.',
+        })
       writelnErr('--schema is not supported for fetch commands.')
       exit(1)
       return
@@ -2022,6 +2200,7 @@ async function serveImpl(
       if (effectiveOpts) s.options = Schema.toJsonSchema(effectiveOpts)
       if (cmd.output) s.output = Schema.toJsonSchema(cmd.output)
       if (options.globals?.schema) s.globals = Schema.toJsonSchema(options.globals.schema)
+      if (mode) return { type: 'builtin', data: schemaResult }
       writeln(formatOutput(schemaResult, format))
     } else {
       // Legacy `--schema` flag returns flat format: { args, env, options, output }
@@ -2031,12 +2210,14 @@ async function serveImpl(
       if (effectiveOpts) result.options = Schema.toJsonSchema(effectiveOpts)
       if (cmd.output) result.output = Schema.toJsonSchema(cmd.output)
       if (options.globals?.schema) result.globals = Schema.toJsonSchema(options.globals.schema)
+      if (mode) return { type: 'builtin', data: result }
       writeln(formatOutput(result, format))
     }
     return
   }
 
   if ('help' in resolved) {
+    if (input.count) unused()
     writeln(
       Help.formatRoot(`${name} ${resolved.path}`, {
         configFlag,
@@ -2049,7 +2230,7 @@ async function serveImpl(
   }
 
   let updateCta: FormattedCtaBlock | undefined
-  if (human && options.update !== false) {
+  if (human && options.update !== false && !(input.count && 'error' in resolved)) {
     const update = Update.check(name, updateOptions)
     if (update)
       updateCta = {
@@ -2109,6 +2290,14 @@ async function serveImpl(
       ? (effective.command as CommandDefinition<any, any, any>).render
       : undefined
   // Set by the command resolution path to enable --fields validation warnings.
+  if (mode)
+    Object.assign(mode.view, {
+      start,
+      format,
+      render,
+      hidden: !renderOutput && !fullOutput,
+      notice: noticeCta,
+    })
   let commandOutputSchema: Record<string, unknown> | undefined
 
   function truncate(s: string): {
@@ -2219,10 +2408,19 @@ async function serveImpl(
   }
 
   function writeFailure(failure: Command.execute.Failure, command: string) {
+    if (failure.fields && human && !fullOutput && !tokenCount) {
+      writelnErr(formatHumanError(failure.error))
+      for (const [key, value] of Object.entries(failure.fields))
+        writelnErr(key + ': ' + Json.stringify(value))
+      const cta = formatCtaBlock(displayName, failure.cta)
+      if (cta) writelnErr(formatHumanCta(cta))
+      exit(failure.exitCode ?? 1)
+      return
+    }
     const cta = formatCtaBlock(displayName, failure.cta)
     write({
       ok: false,
-      error: failure.error,
+      error: { ...failure.error, ...failure.fields },
       meta: {
         command,
         duration: `${Math.round(performance.now() - start)}ms`,
@@ -2233,6 +2431,7 @@ async function serveImpl(
   }
 
   if ('error' in effective) {
+    if (input.count) unused()
     const helpCmd = effective.path ? `${name} ${effective.path} --help` : `${name} --help`
     const parent = effective.path ? `${name} ${effective.path}` : name
     const candidates = 'commands' in effective ? [...effective.commands.keys()] : []
@@ -2250,6 +2449,7 @@ async function serveImpl(
       description: ctaCommands.length === 1 ? 'Suggested command:' : 'Suggested commands:',
       commands: ctaCommands,
     }
+    if (mode) return { ...Command.failure({ code: 'COMMAND_NOT_FOUND', message }), expanded: cta }
     if (human && !fullOutput) {
       writelnErr(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
       const mergedCta = noticeCta
@@ -2274,6 +2474,8 @@ async function serveImpl(
 
   // Globals are re-parsed from the full argv once the command is known. Only globals can precede
   // the command path, so every parse starts with the same `depth` path tokens.
+  if (input.count && 'command' in effective && !effective.command.args) unused()
+  if (mode) mode.view.command = effective.path
   const depth = filtered.length - effective.rest.length
 
   // Fetch gateway execution path
@@ -2287,10 +2489,61 @@ async function serveImpl(
       ...((effective as any).middlewares ?? []),
     ]
 
+    function prepareRequest() {
+      try {
+        const request = Fetch.parseArgv(fetchRest)
+        request.path = input.path((fetchGateway.basePath ?? '') + request.path)
+        return Fetch.buildRequest(request)
+      } catch (error) {
+        if (!literal || error instanceof ParseError) throw error
+        throw new ParseError({ message: errorMessage(error) })
+      }
+    }
+    const prepared = literal || mode ? prepareRequest() : undefined
+    if (mode) {
+      mode.view.gateway = true
+      const request = prepared!
+      const vars = Command.varDefaults(options.vars)
+      return unwind(
+        fetchMiddleware,
+        {
+          agent: !human,
+          command: path,
+          displayName,
+          env: options.envSchema
+            ? Parser.parseEnv(options.envSchema, options.env ?? process.env)
+            : {},
+          format,
+          formatExplicit,
+          globals,
+          name,
+          set(key: string, value: unknown) {
+            vars[key] = value
+          },
+          var: vars,
+          version: options.version,
+        },
+        async () => {
+          if (!['GET', 'HEAD'].includes(request.method)) mode.mutate()
+          const response = await fetchGateway.fetch(request)
+          if (!response.ok) {
+            const output = await Fetch.parseResponse(response).catch(() => ({
+              ok: false,
+              status: response.status,
+              data: null,
+              headers: response.headers,
+            }))
+            return { ...Command.failure(Fetch.parseError(output)), source: output.data }
+          }
+          if (Fetch.isStreamingResponse(response))
+            return { stream: Fetch.parseStreamingResponse(response) }
+          return { ok: true, data: (await Fetch.parseResponse(response)).data }
+        },
+        mode.consume,
+      )
+    }
     const runFetch = async () => {
-      const input = Fetch.parseArgv(fetchRest)
-      if (fetchGateway.basePath) input.path = fetchGateway.basePath + input.path
-      const request = Fetch.buildRequest(input)
+      const request = prepared ?? prepareRequest()
       const response = await fetchGateway.fetch(request)
 
       // Streaming path — NDJSON responses pipe through handleStreaming
@@ -2344,8 +2597,7 @@ async function serveImpl(
         : {}
       if (fetchMiddleware.length > 0) {
         const varsMap = Command.varDefaults(options.vars)
-        const errorFn = (opts: Command.ErrorOptions): never =>
-          ({ [sentinel]: 'error', ...opts }) as never
+        const errorFn = Command.errorResult
         const mwCtx: MiddlewareContext = {
           agent: !human,
           command: path,
@@ -2386,7 +2638,7 @@ async function serveImpl(
 
   const parsed = parseGlobalOptions(true, {
     alias: command.alias as Record<string, string> | undefined,
-    options: command.options,
+    options: literal ? getCommandOptionsSchema(command) : command.options,
   })
   if (!parsed) return
   const commandRest = parsed.slice(depth)
@@ -2396,6 +2648,7 @@ async function serveImpl(
     commandOutputSchema = Schema.toJsonSchema(command.output) as Record<string, unknown>
 
   // Collect middleware: root CLI + groups traversed + per-command
+  if (mode) mode.view.schema = commandOutputSchema
   const allMiddleware = [
     ...(options.middlewares ?? []),
     ...('middlewares' in resolved
@@ -2422,6 +2675,7 @@ async function serveImpl(
         loader: options.config?.loader,
       })
     } catch (error) {
+      if (mode) return Command.fromError(error)
       writeFailure(Command.fromError(error), path)
       return
     }
@@ -2430,6 +2684,8 @@ async function serveImpl(
   const result = await Command.execute(command, {
     agent: !human,
     argv: commandRest,
+    append: input.append,
+    settle: mode,
     defaults,
     displayName,
     env: options.envSchema,
@@ -2448,6 +2704,7 @@ async function serveImpl(
   const duration = `${Math.round(performance.now() - start)}ms`
 
   // Streaming path — async generator
+  if (mode && !('stream' in result)) return result
   if ('stream' in result) {
     await handleStreaming(result.stream, {
       name: displayName,
@@ -3363,7 +3620,9 @@ function resolveCommand(
 /** @internal Options for serveImpl, extending public serve.Options with internal metadata. */
 declare namespace serveImpl {
   type Options = Pick<serve.Options, 'env'> &
-    ReturnType<typeof delivery> & {
+    Pick<ReturnType<typeof delivery>, 'event' | 'tty' | 'startOutput'> & {
+      input: ReturnType<typeof invocation>
+      mode: ReturnType<typeof presentation> | undefined
       /** MCP resources, resource templates, and prompts registered on the CLI. */
       features?: Mcp.Features | undefined
       /** Loads one deferred command group by name, or every group when omitted. */
@@ -3456,6 +3715,7 @@ declare namespace serveImpl {
 /** @internal Extracts built-in flags from argv. */
 const validFormats = new Set(['toon', 'json', 'yaml', 'md', 'jsonl'] as const)
 
+class MissingValue extends ParseError {}
 function extractBuiltinFlags(argv: string[], options: extractBuiltinFlags.Options = {}) {
   let fullOutput = false
   let llms = false
@@ -3482,6 +3742,19 @@ function extractBuiltinFlags(argv: string[], options: extractBuiltinFlags.Option
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!
+    if (
+      options.literal &&
+      [
+        '--format',
+        '--filter-output',
+        '--fields',
+        '--token-limit',
+        '--token-offset',
+        cfgFlag,
+      ].includes(token) &&
+      (!argv[i + 1] || argv[i + 1]!.startsWith('--'))
+    )
+      throw new MissingValue({ message: 'Missing value for flag: ' + token })
     if (token === '--full-output') fullOutput = true
     else if (token === '--llms') llms = true
     else if (token === '--llms-full') llmsFull = true
@@ -3573,6 +3846,7 @@ function extractBuiltinFlags(argv: string[], options: extractBuiltinFlags.Option
 
 declare namespace extractBuiltinFlags {
   type Options = {
+    literal?: boolean | undefined
     configFlag?: string | undefined
     /** Whether `--update` is a built-in flag. Defaults to `true`. */
     update?: boolean | undefined
@@ -4261,46 +4535,6 @@ type CtaBlock<commands extends CommandsMap = Commands> = {
   description?: string | undefined
 }
 
-/** @internal Formats an error for human-readable TTY output. */
-function formatHumanError(error: {
-  code: string
-  message: string
-  hint?: string | undefined
-  fieldErrors?: FieldError[] | undefined
-}): string {
-  const prefix =
-    error.code === 'UNKNOWN' || error.code === 'COMMAND_NOT_FOUND'
-      ? 'Error'
-      : `Error (${error.code})`
-  let out = `${prefix}: ${error.message}`
-  if (error.fieldErrors) for (const fe of error.fieldErrors) out += `\n  ${fe.path}: ${fe.message}`
-  if (error.hint) out += `\nHint: ${error.hint}`
-  return out
-}
-
-/** @internal Formats a CTA block for human-readable TTY output. */
-function formatHumanCta(cta: FormattedCtaBlock): string {
-  const lines: string[] = ['', cta.description]
-  const maxLen = Math.max(...cta.commands.map((c) => c.command.length))
-  for (const c of cta.commands) {
-    const desc = c.description ? `  ${''.padEnd(maxLen - c.command.length)}# ${c.description}` : ''
-    lines.push(`  ${c.command}${desc}`)
-  }
-  return lines.join('\n')
-}
-
-/** @internal Merges framework-generated CTA blocks while preserving the first description. */
-function mergeFormattedCtas(
-  ...blocks: (FormattedCtaBlock | undefined)[]
-): FormattedCtaBlock | undefined {
-  const defined = blocks.filter((block): block is FormattedCtaBlock => block !== undefined)
-  if (defined.length === 0) return undefined
-  return {
-    description: defined[0]!.description,
-    commands: defined.flatMap((block) => block.commands),
-  }
-}
-
 /** @internal Type guard for sentinel results. */
 function hasRequiredArgs(args: z.ZodObject<z.ZodRawShape>): boolean {
   return Object.values(args.shape).some((field) => field._zod.optout !== 'optional')
@@ -4342,17 +4576,19 @@ async function handleStreaming(
         JSON.stringify({
           type: 'error',
           ok: false,
-          error: failure.error,
+          error: { ...failure.error, ...failure.fields },
           ...(cta ? { meta: { cta } } : undefined),
         }),
       )
     else if (incremental) {
       ctx.writelnErr(formatHumanError(failure.error))
+      for (const [key, value] of Object.entries(failure.fields ?? {}))
+        ctx.writelnErr(key + ': ' + Json.stringify(value))
       if (cta) ctx.writelnErr(formatHumanCta(cta))
     } else
       ctx.write({
         ok: false,
-        error: failure.error,
+        error: { ...failure.error, ...failure.fields },
         meta: {
           command: ctx.path,
           duration: `${Math.round(performance.now() - ctx.start)}ms`,
@@ -4910,14 +5146,7 @@ export type CommandDefinition<
     /** Parsed environment variables. */
     env: InferOutput<env>
     /** Return an error result with optional CTAs. */
-    error: (options: {
-      code: string
-      cta?: CtaBlock | undefined
-      exitCode?: number | undefined
-      hint?: string | undefined
-      message: string
-      retryable?: boolean | undefined
-    }) => never
+    error: (options: ErrorOptions<CtaBlock>) => never
     /** The resolved output format (e.g. `'toon'`, `'json'`, `'jsonl'`). */
     format: Formatter.Format
     /** Whether the user explicitly passed `--format` or `--json`. */
