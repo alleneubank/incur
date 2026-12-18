@@ -40,3 +40,21 @@ test('error declarations retain the caller CTA, optional fields and inferred arg
     },
   })
 })
+
+test('annotations are scalar records under underscore keys other than _warnings', () => {
+  const cli = Cli.create('tool', { warnings: 'final', annotations: ['_filtered'] })
+  // @ts-expect-error a declared key starts with an underscore
+  Cli.create('tool', { warnings: 'final', annotations: ['filtered'] })
+  cli.command('read', {
+    run(c) {
+      c.ok(1, { annotations: { _filtered: true, _scope: 'chat', _count: 0, _none: null } })
+      // @ts-expect-error an annotation key starts with an underscore
+      c.ok(1, { annotations: { filtered: true } })
+      // @ts-expect-error only the presentation layer owns the label list
+      c.ok(1, { annotations: { _warnings: null } })
+      // @ts-expect-error annotation values are JSON scalars
+      c.ok(1, { annotations: { _filtered: { nested: true } } })
+      return c.ok(1, { cta: { commands: ['read'] }, annotations: undefined })
+    },
+  })
+})

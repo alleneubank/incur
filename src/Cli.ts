@@ -15,6 +15,7 @@ import * as Fetch from './Fetch.js'
 import * as Filter from './Filter.js'
 import * as Formatter from './Formatter.js'
 import * as Help from './Help.js'
+import * as Annotation from './internal/annotations.js'
 import {
   builtinCommands,
   type CommandMeta,
@@ -336,6 +337,7 @@ export function create(
   const literal = def.operands === 'literal'
   const json = def.errors?.format === 'json'
   const final = def.warnings === 'final'
+  const reserved = Annotation.declaration(def.annotations, final)
   const settled = json || final
   function enqueue(work: Promise<void>) {
     // Resolution starts at definition time. Keep the original rejection for every transport.
@@ -572,7 +574,12 @@ export function create(
       const owner = delivery(serveOptions, settled, json)
       const { head, hook } = input
       const mode = settled
-        ? presentation(name, owner.tty, { json, final, sanitize: def.sanitize }, owner.chunks)
+        ? presentation(
+            name,
+            owner.tty,
+            { json, final, sanitize: def.sanitize, annotations: reserved },
+            owner.chunks,
+          )
         : undefined
       let result: Completion | undefined
       let startup = true
@@ -612,6 +619,7 @@ export function create(
               mode,
               load,
               aliases: def.aliases,
+              annotations: reserved,
               banner: def.banner,
               config: def.config,
               description: def.description,
@@ -799,6 +807,16 @@ export declare namespace create {
     errors?: { format: 'json' } | undefined
     /** Scan full CLI results and keep warnings on the final presentation. */
     warnings?: 'final' | undefined
+    /**
+     * Keys the CLI reserves for root annotations, which handlers pass to `c.ok()`. Each matches
+     * `/^_[a-z][a-z_]*$/` and is not `_warnings`; at most 8. Requires `warnings: 'final'`.
+     *
+     * On the CLI, every final success record carries a handler's annotations at its root, after
+     * projection, `--fields`, token windows and `--token-count`, beside the data and before
+     * `_warnings`. A success value that owns a reserved key moves under `value`, annotated or not,
+     * so a value never supplies an annotation. HTTP and MCP responses do not carry annotations.
+     */
+    annotations?: `_${string}`[] | undefined
     /** Map of option names to single-char aliases. */
     alias?: options extends z.ZodObject<any>
       ? Partial<Record<keyof z.output<options>, string>>
@@ -909,8 +927,8 @@ export declare namespace create {
           globals: InferOutput<globals>
           /** The CLI name. */
           name: string
-          /** Return a success result with optional metadata (e.g. CTAs). */
-          ok: (data: InferReturn<output>, meta?: { cta?: CtaBlock | undefined }) => never
+          /** Return a success result with optional metadata (e.g. CTAs and annotations). */
+          ok: (data: InferReturn<output>, meta?: OkMeta) => never
           options: InferOutput<options>
           /** Variables set by middleware. */
           var: InferVars<vars>
@@ -2615,6 +2633,7 @@ async function serveImpl(
 
   const result = await Command.execute(command, {
     agent: !human,
+    annotations: options.annotations,
     argv: commandRest,
     append: input.append,
     settle: mode,
@@ -3555,6 +3574,8 @@ declare namespace serveImpl {
     Pick<ReturnType<typeof delivery>, 'event' | 'tty' | 'startOutput'> & {
       input: ReturnType<typeof invocation>
       mode: ReturnType<typeof presentation> | undefined
+      /** Annotation keys the CLI declares. */
+      annotations: readonly string[]
       /** MCP resources, resource templates, and prompts registered on the CLI. */
       features?: Mcp.Features | undefined
       /** Loads one deferred command group by name, or every group when omitted. */
@@ -4471,6 +4492,23 @@ type CtaBlock<commands extends CommandsMap = Commands> = {
   description?: string | undefined
 }
 
+/** A JSON scalar carried by a root annotation. */
+export type AnnotationValue = string | number | boolean | null
+
+/**
+ * Root annotations for `c.ok()`. incur accepts only keys the CLI declares in `annotations`, and
+ * fails the command as `UNKNOWN` otherwise, without echoing keys or values.
+ */
+export type Annotations = { [key: `_${string}`]: AnnotationValue } & { _warnings?: never }
+
+/** @internal Metadata a handler passes to `c.ok()`. */
+type OkMeta = {
+  /** Suggested commands to run next. */
+  cta?: CtaBlock | undefined
+  /** Annotations for the root of every final success record. */
+  annotations?: Annotations | undefined
+}
+
 /** @internal Type guard for sentinel results. */
 function hasRequiredArgs(args: z.ZodObject<z.ZodRawShape>): boolean {
   return Object.values(args.shape).some((field) => field._zod.optout !== 'optional')
@@ -5043,8 +5081,8 @@ export type CommandDefinition<
     globals: InferOutput<globals>
     /** The CLI name. */
     name: string
-    /** Return a success result with optional metadata (e.g. CTAs). */
-    ok: (data: InferReturn<output>, meta?: { cta?: CtaBlock | undefined }) => never
+    /** Return a success result with optional metadata (e.g. CTAs and annotations). */
+    ok: (data: InferReturn<output>, meta?: OkMeta) => never
     /** The inbound HTTP request when invoked via HTTP or HTTP MCP; undefined for CLI/stdio invocations. */
     request?: Request | undefined
     options: InferOutput<options>

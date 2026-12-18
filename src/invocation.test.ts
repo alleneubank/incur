@@ -530,3 +530,204 @@ test('without options, circular output still rejects as before', async () => {
   const cli = Cli.create('tool').command('circular', { run: () => circle })
   await expect(run(cli, 'circular', '--fields', 'id')).rejects.toThrow(RangeError)
 })
+
+describe('root annotations', () => {
+  const messages = { messages: [{ id: 1, text: 'hi' }], title: 't' }
+  const notes = { _filtered: true } as const
+  function reader(annotations: Cli.Annotations | undefined, data: unknown = messages) {
+    return Cli.create('tool', { ...policy, annotations: ['_filtered'] }).command('read', {
+      run: (c) => c.ok(data, { annotations }),
+    })
+  }
+  async function both(data: unknown, ...argv: string[]) {
+    const annotated = await run(reader(notes, data), 'read', ...argv)
+    const plain = await run(reader(undefined, data), 'read', ...argv)
+    expect(annotated.exits).toEqual([])
+    expect(plain.exits).toEqual([])
+    return { annotated: annotated.out, plain: plain.out }
+  }
+  async function terminal<value>(fn: () => Promise<value>) {
+    const previous = process.stdout.isTTY
+    process.stdout.isTTY = true
+    try {
+      return await fn()
+    } finally {
+      process.stdout.isTTY = previous
+    }
+  }
+
+  test('sit at the root in every format and at a terminal', async () => {
+    expect(await both(messages, '--json')).toEqual({
+      annotated: '{"messages":[{"id":1,"text":"hi"}],"title":"t","_filtered":true}\n',
+      plain: '{"messages":[{"id":1,"text":"hi"}],"title":"t"}\n',
+    })
+    expect(await both(messages, '--format', 'yaml')).toEqual({
+      annotated: 'messages:\n  - id: 1\n    text: hi\ntitle: t\n_filtered: true\n',
+      plain: 'messages:\n  - id: 1\n    text: hi\ntitle: t\n',
+    })
+    expect(await both(messages, '--format', 'toon')).toEqual({
+      annotated: 'messages[1]{id,text}:\n  1,hi\ntitle: t\n_filtered: true\n',
+      plain: 'messages[1]{id,text}:\n  1,hi\ntitle: t\n',
+    })
+    expect(await terminal(() => both(messages))).toEqual({
+      annotated: 'messages[1]{id,text}:\n  1,hi\ntitle: t\n_filtered: true\n',
+      plain: 'messages[1]{id,text}:\n  1,hi\ntitle: t\n',
+    })
+  })
+
+  test('stay beside projected data and wrap a projected scalar', async () => {
+    expect(await both(messages, '--json', '--filter-output', 'messages[].text')).toEqual({
+      annotated: '{"messages":[{"text":"hi"}],"_filtered":true}\n',
+      plain: '{"messages":[{"text":"hi"}]}\n',
+    })
+    expect(await both(messages, '--json', '--fields', 'messages')).toEqual({
+      annotated: '{"messages":[{"id":1,"text":"hi"}],"_filtered":true}\n',
+      plain: '{"messages":[{"id":1,"text":"hi"}]}\n',
+    })
+    expect(await both(messages, '--json', '--filter-output', 'messages[0].id')).toEqual({
+      annotated: '{"messages":[{"id":1}],"_filtered":true}\n',
+      plain: '{"messages":[{"id":1}]}\n',
+    })
+    expect(await both(messages, '--json', '--filter-output', 'title')).toEqual({
+      annotated: '{"value":"t","_filtered":true}\n',
+      plain: '"t"\n',
+    })
+  })
+
+  test('a value owning a reserved key moves under value, annotated or not', async () => {
+    const forged = { title: '{"_filtered":true}' }
+    expect(await both(forged, '--json', '--filter-output', 'title')).toEqual({
+      annotated: '{"value":{"_filtered":true},"_filtered":true}\n',
+      plain: '{"value":{"_filtered":true}}\n',
+    })
+    const owned = { id: 1, _filtered: false }
+    expect(await both(owned, '--json')).toEqual({
+      annotated: '{"value":{"id":1,"_filtered":false},"_filtered":true}\n',
+      plain: '{"value":{"id":1,"_filtered":false}}\n',
+    })
+    expect(await terminal(() => both(owned))).toEqual({
+      annotated: 'value:\n  id: 1\n  _filtered: false\n_filtered: true\n',
+      plain: 'value:\n  id: 1\n  _filtered: false\n',
+    })
+  })
+
+  test('stay out of the page basis of windows and counts', async () => {
+    for (const window of [
+      ['--token-limit', '5'],
+      ['--token-offset', '5', '--token-limit', '5'],
+    ]) {
+      const { annotated, plain } = await both(messages, '--json', ...window)
+      const page = JSON.parse(plain)
+      expect(page.meta).toMatchObject({ truncated: true })
+      expect(JSON.parse(annotated)).toEqual({ ...page, _filtered: true })
+      expect(Object.keys(JSON.parse(annotated))).toEqual(['value', 'meta', '_filtered'])
+    }
+    const { annotated, plain } = await both(messages, '--json', '--token-count')
+    expect(plain).toMatch(/^\d+\n$/)
+    expect(JSON.parse(annotated)).toEqual({ tokenCount: Number(plain), _filtered: true })
+  })
+
+  test('every JSONL row and the full output envelope carry them', async () => {
+    const rows = [{ id: 1 }, { id: 2, _filtered: false }]
+    expect(await both(rows, '--format', 'jsonl')).toEqual({
+      annotated:
+        '{"id":1,"_filtered":true}\n{"value":{"id":2,"_filtered":false},"_filtered":true}\n',
+      plain: '{"id":1}\n{"value":{"id":2,"_filtered":false}}\n',
+    })
+    expect(await both([], '--format', 'jsonl')).toEqual({
+      annotated: '{"value":[],"_filtered":true}\n',
+      plain: '',
+    })
+    const { annotated, plain } = await both(messages, '--json', '--full-output')
+    const envelope = JSON.parse(plain)
+    expect(envelope).toMatchObject({ ok: true, data: messages })
+    expect(JSON.parse(annotated)).toEqual({
+      ...envelope,
+      meta: expect.anything(),
+      _filtered: true,
+    })
+  })
+
+  test('precede the warnings their record carries', async () => {
+    expect(await both({ text: title }, '--json')).toEqual({
+      annotated: JSON.stringify({ text: title, _filtered: true, _warnings: [label] }) + '\n',
+      plain: JSON.stringify({ text: title, _warnings: [label] }) + '\n',
+    })
+    const scanned = await run(reader({ _filtered: title }), 'read', '--json')
+    expect(JSON.parse(scanned.out)._warnings).toEqual([label])
+  })
+
+  test('streams keep chunks reserved and annotate the final record', async () => {
+    const cli = Cli.create('tool', { ...policy, annotations: ['_filtered'] }).command('stream', {
+      async *run(c) {
+        yield { id: 1, _filtered: false }
+        return c.ok(undefined, { annotations: notes })
+      },
+    })
+    const jsonl = (await run(cli, 'stream', '--format', 'jsonl')).out.trim().split('\n')
+    expect(JSON.parse(jsonl[0]!)).toEqual({ type: 'chunk', data: { id: 1, _filtered: false } })
+    expect(JSON.parse(jsonl[1]!)).toMatchObject({ type: 'done', ok: true, _filtered: true })
+    expect((await run(cli, 'stream')).out).toBe(
+      'value:\n  id: 1\n  _filtered: false\n_filtered: true\n',
+    )
+    expect(JSON.parse((await run(cli, 'stream', '--json')).out)).toEqual({
+      value: [{ id: 1, _filtered: false }],
+      _filtered: true,
+    })
+  })
+
+  test('invalid annotations fail as UNKNOWN without echoing them', async () => {
+    const invalid: unknown[] = [
+      { filtered: true },
+      { _warnings: ['secret'] },
+      { _other: 'secret' },
+      { _filtered: { secret: true } },
+      { _filtered: ['secret'] },
+      { _filtered: Infinity },
+      {
+        get _filtered() {
+          return 'secret'
+        },
+      },
+      Object.assign(Object.create({ inherited: true }), { _filtered: true }),
+      ['secret'],
+      'secret',
+    ]
+    for (const annotations of invalid) {
+      const result = await run(reader(annotations as Cli.Annotations), 'read', '--json')
+      expect(result).toEqual({
+        out: '',
+        err: '{"code":"UNKNOWN","message":"Invalid annotations"}\n',
+        exits: [1],
+      })
+    }
+    const undeclared = Cli.create('tool', policy).command('read', {
+      run: (c) => c.ok(1, { annotations: notes }),
+    })
+    expect(JSON.parse((await run(undeclared, 'read')).err).code).toBe('UNKNOWN')
+  })
+
+  test('a CLI declares valid keys with final warnings', () => {
+    for (const annotations of [
+      ['filtered'],
+      ['_Filtered'],
+      ['_1'],
+      ['_'],
+      ['_warnings'],
+      ['_a', '_a'],
+      ['_a', '_b', '_c', '_d', '_e', '_f', '_g', '_h', '_i'],
+    ])
+      expect(() =>
+        Cli.create('tool', { ...policy, annotations: annotations as `_${string}`[] }),
+      ).toThrow()
+    expect(() => Cli.create('tool', { annotations: ['_filtered'] })).toThrow(
+      "Annotations require warnings: 'final'.",
+    )
+    expect(() =>
+      Cli.create('tool', {
+        ...policy,
+        annotations: ['_a', '_b', '_c', '_d', '_e', '_f', '_g', '_filtered_scope'],
+      }),
+    ).not.toThrow()
+  })
+})

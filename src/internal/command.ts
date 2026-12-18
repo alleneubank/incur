@@ -6,6 +6,7 @@ import { IncurError, ValidationError } from '../Errors.js'
 import type { Context as MiddlewareContext, Handler as MiddlewareHandler } from '../middleware.js'
 import * as Parser from '../Parser.js'
 import { toJsonSchema } from '../Schema.js'
+import * as Annotations from './annotations.js'
 import { unwind, remoteTools } from './continuation.js'
 import { snapshot } from './fields.js'
 import { bind } from './parser.js'
@@ -24,6 +25,7 @@ type OkResult = {
   [sentinel]: 'ok'
   data: unknown
   cta?: CtaBlock | undefined
+  annotations?: Annotations.Annotations | undefined
 }
 
 /** @internal Options for the `error()` context helper. A thrown `IncurError` carries the same fields. */
@@ -114,8 +116,22 @@ export async function execute(command: any, options: execute.Options): Promise<e
     const commandEnv = command.env ? Parser.parseEnv(command.env, envSource) : {}
 
     // Build sentinel helpers
-    const okFn = (data: unknown, meta: { cta?: CtaBlock | undefined } = {}): never =>
-      ({ [sentinel]: 'ok', data, cta: meta.cta }) as never
+    const okFn = (data: unknown, meta: object = {}): never => {
+      const { cta } = meta as { cta?: CtaBlock | undefined }
+      if (!options.annotations) return { [sentinel]: 'ok', data, cta } as never
+      let annotations
+      try {
+        annotations = Annotations.snapshot(meta, options.annotations)
+      } catch {
+        return errorResult({ code: 'UNKNOWN', message: 'Invalid annotations' })
+      }
+      return {
+        [sentinel]: 'ok',
+        data,
+        cta,
+        ...(annotations ? { annotations } : undefined),
+      } as never
+    }
     const errorFn = errorResult
 
     // Short-circuit when dry-run is requested: return the resolved context without executing.
@@ -202,7 +218,12 @@ export async function execute(command: any, options: execute.Options): Promise<e
     if (isSentinel(awaited)) {
       if (awaited[sentinel] === 'ok') {
         const ok = awaited as OkResult
-        result = { ok: true, data: ok.data, ...(ok.cta ? { cta: ok.cta } : undefined) }
+        result = {
+          ok: true,
+          data: ok.data,
+          ...(ok.cta ? { cta: ok.cta } : undefined),
+          ...(ok.annotations ? { annotations: ok.annotations } : undefined),
+        }
       } else result = failure(awaited as ErrorResult)
       return
     }
@@ -475,6 +496,11 @@ export declare namespace execute {
   type Options = {
     /** Whether the consumer is an agent. */
     agent: boolean
+    /**
+     * Annotation keys the presenting transport declares. `ok()` validates its annotations against
+     * them. Transports that do not present annotations omit this and drop them.
+     */
+    annotations?: readonly string[] | undefined
     /** Admit literal operands after head option collection. */
     append?: ((positionals: string[]) => void) | undefined
     /** CLI-only continuation and effect boundary. */
@@ -552,7 +578,13 @@ export declare namespace execute {
   }
 
   /** Result of executing a command. */
-  type Success = { ok: true; data: unknown; cta?: CtaBlock | undefined }
+  type Success = {
+    ok: true
+    data: unknown
+    cta?: CtaBlock | undefined
+    /** Validated root annotations for the final success record. */
+    annotations?: Annotations.Annotations | undefined
+  }
   /** Settled result or a stream owned by the transport. */
   type Result = Success | Failure | { stream: AsyncGenerator<unknown, unknown, unknown> }
 }

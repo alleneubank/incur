@@ -4,6 +4,7 @@ import { ParseError } from '../Errors.js'
 import * as Filter from '../Filter.js'
 import * as Formatter from '../Formatter.js'
 import * as Sanitize from '../Sanitize.js'
+import type { Annotations } from './annotations.js'
 import * as Command from './command.js'
 import { formatCtaBlock, type FormattedCtaBlock } from './cta.js'
 import type { delivery, RecordOutput } from './delivery.js'
@@ -54,6 +55,19 @@ const line = (s: string) => (!s || s.endsWith('\n') ? s : s + '\n')
 function warn(labels: Set<string>) {
   return labels.size ? 'Warnings:\n' + [...labels].map((label) => '- ' + label + '\n').join('') : ''
 }
+/** One `key: value` line per annotation, as a terminal shows them before the warnings. */
+function annotated(notes: Annotations | undefined) {
+  return Object.entries(notes ?? {})
+    .map(([key, value]) => key + ': ' + Json.stringify(value) + '\n')
+    .join('')
+}
+/** What a record carries at its root beside the data. */
+type Frame = {
+  /** The record reports a write, so its value cannot own an output control. */
+  write?: boolean | undefined
+  cta?: FormattedCtaBlock | undefined
+  notes?: Annotations | undefined
+}
 /** Keep effect state and warning provenance outside of returned data. */
 export function presentation(
   name: string,
@@ -62,15 +76,23 @@ export function presentation(
     json: boolean
     final: boolean
     sanitize?: Parameters<typeof Sanitize.sanitize>[2]
+    /** Annotation keys the CLI reserves. A success value owning one never stands at the root. */
+    annotations?: readonly string[] | undefined
   },
   chunks: ReturnType<typeof delivery>['chunks'],
 ) {
-  const { json, final, sanitize } = options
+  const { json, final, sanitize, annotations: reserved = [] } = options
+  const owns = (value: unknown) =>
+    isRecord(value) && reserved.some((key) => Object.hasOwn(value, key))
+  /** Moves a success value that owns a reserved annotation key under `value`, annotated or not. */
+  const reserve = (value: unknown) => (owns(value) ? { value } : value)
   /**
    * Places framework keys at the root of the emitted record. A value that already owns one moves
    * under `value`. Without final warnings, `_warnings` keeps its legacy meaning and belongs to the value.
+   * Annotations follow the data and precede `_warnings`; a value that is not a record moves under `value`.
    */
-  function marked(value: unknown, set: Set<string>, write = false, cta?: FormattedCtaBlock) {
+  function marked(value: unknown, set: Set<string>, frame: Frame = {}) {
+    const { write, cta, notes } = frame
     const collision =
       isRecord(value) &&
       ((final && Object.hasOwn(value, '_warnings')) ||
@@ -78,8 +100,11 @@ export function presentation(
         (write && controls.some((key) => Object.hasOwn(value, key))))
     const base = collision ? { value } : value
     const content = cta ? { ...(isRecord(base) ? base : { data: base ?? null }), cta } : base
-    if (!set.size) return content
-    return { ...(isRecord(content) ? content : { value: content ?? null }), _warnings: [...set] }
+    const record = notes
+      ? { ...(isRecord(content) ? content : { value: content ?? null }), ...notes }
+      : content
+    if (!set.size) return record
+    return { ...(isRecord(record) ? record : { value: record ?? null }), _warnings: [...set] }
   }
   const view: View = {
     displayName: name,
@@ -177,7 +202,12 @@ export function presentation(
       return { status, err: Json.stringify(safe) + '\n' }
     }
   }
-  function fallback(reason: string, chunk = false, known = labels): RecordOutput {
+  function fallback(
+    reason: string,
+    chunk = false,
+    known = labels,
+    notes?: Annotations,
+  ): RecordOutput {
     if (effect !== 'write')
       return failure(
         Command.failure(
@@ -191,14 +221,14 @@ export function presentation(
       )
     if (view.hidden) return {}
     const fixed = new Set([...known, reason, repeat])
-    if (terminal()) return { out: warn(fixed) }
+    if (terminal()) return { out: annotated(notes) + warn(fixed) }
     const body =
       chunk && view.format === 'jsonl'
         ? { type: 'chunk', data: null }
         : view.fullOutput
           ? { ok: true, data: null, meta: meta() }
           : { value: null }
-    const record = marked(body, fixed)
+    const record = marked(body, fixed, { notes })
     try {
       return { out: line(format(record)) }
     } catch {
@@ -244,7 +274,13 @@ export function presentation(
     scan(data, visible)
     return data
   }
-  function body(data: unknown, set: Set<string>, chunk = false, cta?: FormattedCtaBlock) {
+  function body(
+    data: unknown,
+    set: Set<string>,
+    chunk = false,
+    cta?: FormattedCtaBlock,
+    notes?: Annotations,
+  ) {
     const {
       tokenCount,
       tokenLimit,
@@ -259,8 +295,11 @@ export function presentation(
     const warnings = filterPaths && schema ? Filter.validate(filterPaths, schema) : []
     const info = { ...meta(), ...(cta ? { cta } : {}), ...(warnings.length ? { warnings } : {}) }
     scan(info, set)
+    // A custom renderer receives the value itself, so a value owning a reserved key uses the default.
     const custom =
-      terminal() && !streaming && !tokenCount && data != null ? view.render?.(data) : undefined
+      terminal() && !streaming && !tokenCount && data != null && !owns(data)
+        ? view.render?.(data)
+        : undefined
     scan(custom, set)
     // Formatter interprets a JSON string only where the data stands alone. Wrapped data is literal.
     const alone = fmt === 'json' ? Json.interpret(data) : data
@@ -269,17 +308,18 @@ export function presentation(
       scan(alone, set)
       data = alone
     }
-    // The page basis is the record without warnings. Under full output it is the data alone.
-    const basisValue = wrapped && !tokenCount ? marked(data, new Set(), false, cta) : alone
+    // The page basis is the record without warnings or annotations. Under full output it is the data alone.
+    const basisValue = wrapped && !tokenCount ? marked(reserve(data), new Set(), { cta }) : alone
     // An interpreted basis that is not the output reaches it only through a count or a cut window.
     const paged = new Set<string>()
     if (basisValue === alone && alone !== data) scan(alone, paged)
-    const basis = custom ?? format(basisValue)
+    // At a terminal the text is the record, so a value owning a reserved key renders nested.
+    const basis = custom ?? format(terminal() ? reserve(basisValue) : basisValue)
     if (tokenCount) {
       for (const label of paged) set.add(label)
       count += estimateTokenCount(basis)
       if (chunk) return ''
-      return countText(set)
+      return countText(set, notes)
     }
     if (tokenLimit != null || tokenOffset > 0) {
       const total = estimateTokenCount(basis)
@@ -306,6 +346,7 @@ export function presentation(
               ? ''
               : '[truncated: showing tokens ' + offset + '–' + end + ' of ' + total + ']\n') +
             (cta ? line(formatHumanCta(cta)) : '') +
+            annotated(notes) +
             warn(set)
           )
         const cut = (() => {
@@ -314,25 +355,27 @@ export function presentation(
           if (write) return { value: window, truncated: true }
           return { value: window, meta: page }
         })()
-        return line(format(marked(cut, set)))
+        return line(format(marked(cut, set, { notes })))
       }
     }
     if (terminal()) {
       const suggestions = cta ? line(formatHumanCta(cta)) : ''
       scan(suggestions, set)
-      const text = line(basis) + suggestions
+      const text = line(basis) + suggestions + annotated(notes)
       return text + warn(set)
     }
     if (chunk && jsonl) return line(format(marked({ type: 'chunk', data: data ?? null }, set)))
-    if (fullOutput && !chunk) return line(format(marked({ ok: true, data, meta: info }, set)))
-    if (final && jsonl && Array.isArray(data) && !cta && (data.length || !set.size))
-      return line(format(data.map((row) => marked(row, set, write))))
-    return line(format(marked(data, set, write, cta)))
+    if (fullOutput && !chunk)
+      return line(format(marked({ ok: true, data, meta: info }, set, { notes })))
+    // Rows carry the labels and annotations. Without rows, one record carries them.
+    if (final && jsonl && Array.isArray(data) && !cta && (data.length || (!set.size && !notes)))
+      return line(format(data.map((row) => marked(reserve(row), set, { write, notes }))))
+    return line(format(marked(reserve(data), set, { write, cta, notes })))
   }
-  function countText(set: Set<string>) {
+  function countText(set: Set<string>, notes?: Annotations) {
     if (effect === 'write') set.add('Write executed. Do not repeat the command')
-    if (terminal()) return count + '\n' + warn(set)
-    return line(format(set.size ? marked({ tokenCount: count }, set) : count))
+    if (terminal()) return count + '\n' + annotated(notes) + warn(set)
+    return line(format(set.size || notes ? marked({ tokenCount: count }, set, { notes }) : count))
   }
   /** One incremental chunk, or nothing for a buffered one, as serve writes it without final warnings. */
   function compatibleChunk(data: unknown): RecordOutput {
@@ -397,7 +440,13 @@ export function presentation(
           break
         }
         if (done) {
-          if (Command.isOk(value)) end = { ok: true, data: value.data, cta: value.cta }
+          if (Command.isOk(value))
+            end = {
+              ok: true,
+              data: value.data,
+              cta: value.cta,
+              ...(value.annotations ? { annotations: value.annotations } : undefined),
+            }
           break
         }
         if (chunks.closed) break
@@ -418,6 +467,8 @@ export function presentation(
   }
   async function finish(result: Completion, text: string, notices: string): Promise<RecordOutput> {
     if ('ok' in result && !result.ok) return failure(result)
+    // Errors and framework records never carry annotations.
+    const notes = 'type' in result || !result.ok ? undefined : result.annotations
     try {
       scan(notices)
       if ('type' in result) {
@@ -432,10 +483,10 @@ export function presentation(
         if (result.type === 'protocol' && labels.size) return { err: warn(labels) }
         return { out: text + warn(labels), err: notices }
       }
-      if (!view.hidden) scan([result.cta, view.notice])
+      if (!view.hidden) scan([result.cta, view.notice, notes])
       const data = streaming ? buffer : await prepare(result.data, labels)
       if (streaming && !view.hidden) scan(result.data)
-      if (withheld) return fallback(withheld)
+      if (withheld) return fallback(withheld, false, labels, notes)
       if (compatible()) return { out: compatibleSuccess(data, result.cta), err: notices }
       const hideCta = effect === 'write' || (final && !!sanitize)
       const cta = hideCta
@@ -447,14 +498,19 @@ export function presentation(
       if (streaming && incremental()) {
         const info = { ...meta(), ...(cta ? { cta } : {}) }
         scan(info)
-        if (view.tokenCount) return { out: countText(labels), err }
-        if (view.format === 'jsonl')
-          return { out: line(format(marked({ type: 'done', ok: true, meta: info }, labels))), err }
-        return { out: (cta ? line(formatHumanCta(cta)) : '') + warn(labels), err }
+        if (view.tokenCount) return { out: countText(labels, notes), err }
+        if (view.format === 'jsonl') {
+          const done = marked({ type: 'done', ok: true, meta: info }, labels, { notes })
+          return { out: line(format(done)), err }
+        }
+        return {
+          out: (cta ? line(formatHumanCta(cta)) : '') + annotated(notes) + warn(labels),
+          err,
+        }
       }
-      return { out: body(data, labels, false, cta), err }
+      return { out: body(data, labels, false, cta, notes), err }
     } catch (error) {
-      return fallback(error === blocked ? blocked : invalid)
+      return fallback(error === blocked ? blocked : invalid, false, labels, notes)
     }
   }
   return {
