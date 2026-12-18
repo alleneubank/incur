@@ -3,13 +3,13 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { estimateTokenCount, sliceByTokens } from 'tokenx'
+import { estimateTokenCount } from 'tokenx'
 import { z } from 'zod'
 
 import * as Binary from './Binary.js'
 import { getEffectiveOptionsSchema as getCommandOptionsSchema } from './CommandOptions.js'
 import * as Completions from './Completions.js'
-import type { ErrorOptions, FieldError } from './Errors.js'
+import type { ErrorOptions } from './Errors.js'
 import { IncurError, ParseError, ValidationError } from './Errors.js'
 import * as Fetch from './Fetch.js'
 import * as Filter from './Filter.js'
@@ -27,15 +27,16 @@ import * as Command from './internal/command.js'
 import { unwind } from './internal/continuation.js'
 import { formatCtaBlock, type FormattedCta, type FormattedCtaBlock } from './internal/cta.js'
 import { delivery } from './internal/delivery.js'
+import * as Envelope from './internal/envelope.js'
+import type { Output } from './internal/envelope.js'
 import * as FsCommands from './internal/fsCommands.js'
-import { isPlainObject, isRecord, suggest, toKebab } from './internal/helpers.js'
+import { isRecord, suggest, toKebab } from './internal/helpers.js'
 import { formatHumanError, formatHumanCta, mergeFormattedCtas } from './internal/human.js'
 import { invocation } from './internal/invocation.js'
 import * as Json from './internal/json.js'
 import { completionWords } from './internal/parser.js'
 import { detectRunner } from './internal/pm.js'
 import { presentation, type Completion } from './internal/presentation.js'
-import type { OneOf } from './internal/types.js'
 import * as Update from './internal/update.js'
 import * as Yaml from './internal/yaml.js'
 import * as Mcp from './Mcp.js'
@@ -2300,112 +2301,26 @@ async function serveImpl(
     })
   let commandOutputSchema: Record<string, unknown> | undefined
 
-  function truncate(s: string): {
-    text: string
-    truncated: boolean
-    nextOffset?: number | undefined
-  } {
-    if (tokenLimit == null && tokenOffset == null) return { text: s, truncated: false }
-    const total = estimateTokenCount(s)
-    const offset = tokenOffset ?? 0
-    const end = tokenLimit != null ? offset + tokenLimit : total
-    if (offset === 0 && end >= total) return { text: s, truncated: false }
-    const sliced = sliceByTokens(s, offset, end)
-    const start = Math.min(offset, total)
-    const actualEnd = Math.min(end, total)
-    const nextOffset = actualEnd < total ? actualEnd : undefined
-    return {
-      text: `${sliced}\n[truncated: showing tokens ${start}–${actualEnd} of ${total}]`,
-      truncated: true,
-      nextOffset,
-    }
-  }
-
   // `custom` is false for buffered streams: their data is the array of chunks, not the output.
   function write(output: Output, custom = true) {
-    if (filterPaths && output.ok && output.data != null) {
-      output = { ...output, data: Filter.apply(output.data, filterPaths) }
-      // Validate filter paths against the output schema and surface unknown-field warnings.
-      if (commandOutputSchema) {
-        const warnings = Filter.validate(filterPaths, commandOutputSchema)
-        if (warnings.length > 0) {
-          const existingWarnings = (output.meta as any).warnings as string[] | undefined
-          output = {
-            ...output,
-            meta: {
-              ...output.meta,
-              warnings: [...(existingWarnings ?? []), ...warnings],
-            },
-          }
-        }
-      }
+    const view = {
+      format,
+      pretty: tty,
+      human,
+      fullOutput,
+      renderOutput,
+      render,
+      notice: noticeCta,
+      filterPaths,
+      schema: commandOutputSchema,
+      tokenCount,
+      tokenLimit,
+      tokenOffset,
     }
-    if (noticeCta) {
-      const existing = output.meta.cta
-      output = {
-        ...output,
-        meta: {
-          ...output.meta,
-          cta: existing
-            ? {
-                description: existing.description,
-                commands: [...existing.commands, ...noticeCta.commands],
-              }
-            : noticeCta,
-        },
-      }
-    }
-    // Route non-ok output through stderr so `eval "$(cli cmd 2>/dev/null)"` stays safe.
-    const writelnOut = output.ok ? writeln : writelnErr
-    if (tokenCount) {
-      const base = output.ok ? output.data : output.error
-      const formatted = base != null ? formatOutput(base, format) : ''
-      return writelnOut(String(estimateTokenCount(formatted)))
-    }
-    const cta = output.meta.cta
-    if (human && !fullOutput) {
-      if (output.ok && output.data != null && renderOutput) {
-        const t = truncate(
-          (custom ? render?.(output.data) : undefined) ?? formatOutput(output.data, format),
-        )
-        writeln(t.text)
-      } else if (!output.ok) writelnErr(formatHumanError(output.error))
-      if (cta) writelnOut(formatHumanCta(cta))
-      return
-    }
-    if (fullOutput) {
-      if (tokenLimit != null || tokenOffset != null) {
-        // Truncate data separately so meta (including nextOffset) is always visible
-        const dataFormatted =
-          output.ok && output.data != null
-            ? formatOutput(output.data, format)
-            : !output.ok
-              ? formatOutput(output.error, format)
-              : ''
-        const t = truncate(dataFormatted)
-        if (t.truncated) {
-          const envelope: Record<string, unknown> = output.ok
-            ? { ok: true, data: t.text }
-            : { ok: false, error: t.text }
-          const meta: Record<string, unknown> = { ...output.meta }
-          if (t.nextOffset != null) meta.nextOffset = t.nextOffset
-          envelope.meta = meta
-          return writelnOut(formatOutput(envelope, format))
-        }
-      }
-      return writelnOut(formatOutput(output, format))
-    }
-    const base = output.ok ? output.data : output.error
-    const formatted = formatOutput(base, format)
-    if (!cta) {
-      if (formatted) writelnOut(truncate(formatted).text)
-      return
-    }
-    // Only plain objects can take `cta` as a sibling key without changing shape; spreading an
-    // array or other object would turn it into index keys or drop its value.
-    const payload = isPlainObject(base) ? { ...base, cta } : { data: base, cta }
-    writelnOut(truncate(formatOutput(payload, format)).text)
+    for (const line of Envelope.render(output, view, custom))
+      (line.stderr ? stderr : stdout)(line.text)
   }
+  const truncate = (text: string) => Envelope.truncate(text, { tokenLimit, tokenOffset })
 
   function writeFailure(failure: Command.execute.Failure, command: string) {
     if (failure.fields && human && !fullOutput && !tokenCount) {
@@ -4993,54 +4908,6 @@ type InferReturn<output extends z.ZodType | undefined> = output extends z.ZodTyp
 /** @internal Inferred vars type from a Zod schema, or `{}` when no schema is provided. */
 type InferVars<vars extends z.ZodObject<any> | undefined> =
   vars extends z.ZodObject<any> ? z.output<vars> : {}
-
-/** @internal The output envelope written to stdout. */
-type Output = OneOf<
-  | {
-      /** The command's return data. */
-      data: unknown
-      /** Request metadata. */
-      meta: Output.Meta
-      /** Whether the command succeeded. */
-      ok: true
-    }
-  | {
-      /** Error details. */
-      error: {
-        /** Machine-readable error code. */
-        code: string
-        /** Per-field validation errors. */
-        fieldErrors?: FieldError[] | undefined
-        /** Actionable hint for the user. */
-        hint?: string | undefined
-        /** Human-readable error message. */
-        message: string
-        /** Whether the operation can be retried. */
-        retryable?: boolean | undefined
-      }
-      /** Request metadata. */
-      meta: Output.Meta
-      /** Whether the command succeeded. */
-      ok: false
-    }
->
-
-/** @internal */
-declare namespace Output {
-  /** Shared metadata included in every envelope. */
-  type Meta = {
-    /** The command that was invoked. */
-    command: string
-    /** Suggested next commands. */
-    cta?: FormattedCtaBlock | undefined
-    /** Wall-clock duration of the command. */
-    duration: string
-    /** Offset to pass as `--token-offset` to fetch the next page of truncated output. */
-    nextOffset?: number | undefined
-    /** Warnings from sanitization or validation. */
-    warnings?: string[] | undefined
-  }
-}
 
 /** @internal Defines a command's schema, handler, and metadata. */
 export type CommandDefinition<
