@@ -731,3 +731,133 @@ describe('root annotations', () => {
     ).not.toThrow()
   })
 })
+
+describe('handler-owned preview', () => {
+  function reply(preview = true) {
+    const count = { effects: 0, calls: 0 }
+    const cli = Cli.create('tool', policy)
+      .use(async (_, next) => next())
+      .command('reply', {
+        mutates: true,
+        ...(preview
+          ? {
+              preview: 'handler' as const,
+              previewWhen: ({ options }: { options: { explain: boolean } }) =>
+                options.explain === true,
+            }
+          : {}),
+        args: z.object({ chat: z.string(), text: z.string() }),
+        options: z.object({ explain: z.boolean().default(false) }),
+        run(c) {
+          count.calls++
+          if (!c.preview) {
+            count.effects++
+            return { id: 1, text: c.args.text }
+          }
+          if (c.dryRun) return { dry_run: true, chat: c.args.chat, options: c.options }
+          return { explain: ['sendMessage ' + c.args.chat] }
+        },
+      })
+    return { cli, count }
+  }
+  const executed = 'Write executed. Do not repeat the command'
+  const truncated = 'Write output truncated. Do not repeat the command'
+
+  test.each([
+    { flags: ['--dry-run'], effects: 0, calls: 1 },
+    { flags: ['--dry-run', '--token-count'], effects: 0, calls: 1 },
+    { flags: ['--dry-run', '--token-limit', '3'], effects: 0, calls: 1, page: true },
+    { flags: ['--dry-run', '--token-offset', '2'], effects: 0, calls: 1, page: true },
+    { flags: ['--explain'], effects: 0, calls: 1 },
+    { flags: ['--explain', '--token-count'], effects: 0, calls: 1 },
+    { flags: ['--explain', '--token-limit', '3'], effects: 0, calls: 1, page: true },
+    { flags: [], effects: 1, calls: 1 },
+    { flags: ['--token-count'], effects: 1, calls: 1, label: executed },
+    { flags: ['--token-limit', '3'], effects: 1, calls: 1, label: truncated },
+  ])('reply $flags', async ({ flags, effects, calls, label, page }) => {
+    const { cli, count } = reply()
+    const result = await run(cli, 'reply', '--json', ...flags, '--', '42', 'hi')
+    expect(result.exits).toEqual([])
+    expect(result.err).toBe('')
+    expect(count).toEqual({ effects, calls })
+    const record = JSON.parse(result.out)
+    expect(record?._warnings).toEqual(label ? [label] : undefined)
+    if (page)
+      expect(record.meta).toEqual(
+        expect.objectContaining({
+          truncated: true,
+          offset: expect.any(Number),
+          end: expect.any(Number),
+        }),
+      )
+  })
+
+  test('preview and execution return their own values', async () => {
+    const { cli } = reply()
+    const out = async (...flags: string[]) =>
+      JSON.parse((await run(cli, 'reply', '--json', ...flags, '--', '42', 'hi')).out)
+    expect(await out('--dry-run')).toEqual({
+      dry_run: true,
+      chat: '42',
+      options: { explain: false },
+    })
+    expect(await out('--explain')).toEqual({ explain: ['sendMessage 42'] })
+    expect(await out()).toEqual({ id: 1, text: 'hi' })
+  })
+
+  test('a write still refuses a token offset before it runs', async () => {
+    const { cli, count } = reply()
+    const result = await run(cli, 'reply', '--token-offset', '2', '--', '42', 'hi')
+    expect(JSON.parse(result.err)).toMatchObject({ code: 'INVALID_ARGUMENT' })
+    expect(result.exits).toEqual([1])
+    expect(count).toEqual({ effects: 0, calls: 0 })
+  })
+
+  test('an error from the handler carries no write label in either state', async () => {
+    for (const flags of [['--dry-run'], []]) {
+      let calls = 0
+      const cli = Cli.create('tool', policy).command('reply', {
+        mutates: true,
+        preview: 'handler',
+        args: z.object({ chat: z.string() }),
+        run(c) {
+          calls++
+          return c.error(flood)
+        },
+      })
+      const result = await run(cli, 'reply', '--token-count', ...flags, '--', '42')
+      expect(result).toEqual({
+        out: '',
+        err: '{"code":"FLOOD_WAIT","message":"Wait 30 seconds","retryable":true,"retry_after_seconds":30}\n',
+        exits: [3],
+      })
+      expect(calls).toBe(1)
+    }
+  })
+
+  test('without a handler-owned preview, incur answers --dry-run itself', async () => {
+    const { cli, count } = reply(false)
+    const result = await run(cli, 'reply', '--json', '--dry-run', '--', '42', 'hi')
+    expect(JSON.parse(result.out)).toEqual({
+      dryRun: true,
+      command: 'reply',
+      args: { chat: '42', text: 'hi' },
+      options: { explain: false },
+    })
+    expect(count).toEqual({ effects: 0, calls: 0 })
+    const manifest = JSON.parse((await run(reply().cli, '--llms-full', '--format', 'json')).out)
+    expect(manifest.commands[0]).toMatchObject({ name: 'reply', mutates: true })
+  })
+
+  test('a preview requires a mutating command and a condition requires the preview', () => {
+    const run = () => 1
+    for (const definition of [
+      { preview: 'handler', run },
+      { mutates: false, preview: 'handler', run },
+      { mutates: true, preview: 'always', run },
+      { mutates: true, previewWhen: () => true, run },
+      { mutates: true, preview: 'handler', previewWhen: true, run },
+    ])
+      expect(() => Cli.create('tool', policy).command('reply', definition as never)).toThrow()
+  })
+})

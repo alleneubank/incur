@@ -892,6 +892,22 @@ With `warnings: 'final'`, the scanner checks keys, values, metadata and the fina
 
 Under final warnings, a limited read or preview returns a window with `meta.truncated`, `offset`, exclusive `end`, `total` and, when progress is possible, `nextOffset`. A full envelope keeps the window in `data`. Counts with warnings include `tokenCount`. Either output switch waits for middleware and stream cleanup and protects declared writes. Mark every write with `mutates: true`. Non-GET/HEAD gateways, remote tools and handler-managed dry runs also receive write protection. Positive write offsets are refused. Counts still execute writes. Truncated or withheld write results stay successful after successful execution and carry a warning when the stream is available. No continuation is offered. Never repeat a write to recover its output. A broken descriptor can lose bytes, and a real handler or middleware failure can follow a side effect. Verify state independently before deciding what to do.
 
+A mutating command can preview with its own handler. With `preview: 'handler'`, `--dry-run` runs the handler with `c.dryRun` and `c.preview` set instead of printing the resolved context. `previewWhen({ args, options })` is called after parsing and before write state, and previews without `--dry-run` when it returns `true`, with `c.dryRun` false. A preview never enters write state, whatever the handler returns or throws, so its output carries no write warning and follows read rules for token windows and offsets. Otherwise the command enters write state before `run` and `c.preview` is false. `--dry-run` stays an incur control that handler options never contain.
+
+```ts
+cli.command('reply', {
+  mutates: true,
+  preview: 'handler',
+  previewWhen: ({ options }) => options.explain,
+  args: z.object({ chat: z.string(), text: z.string() }),
+  options: z.object({ explain: z.boolean().default(false) }),
+  run(c) {
+    if (c.preview) return { calls: plan(c.args) }
+    return send(c.args)
+  },
+})
+```
+
 With final warnings, a CLI can declare root annotations, such as `annotations: ['_filtered']`, and a handler attaches them with `c.ok(data, { annotations: { _filtered: true } })`. Each final success record carries them at its root, after projection, `--fields`, token windows and `--token-count`, beside the data and before `_warnings`. Scalars, arrays and `null` move under `value`. JSONL array rows each carry them, a full envelope carries them beside `ok`, `data` and `meta`, and a terminal shows one `key: value` line each before the warning block. They never enter the page basis, so windows and counts match unannotated output. Errors never carry them. A success value that owns a declared key moves under `value` whether or not the handler annotates it, so data, including a projected JSON string, cannot supply an annotation, and a custom `render` is skipped for it. Keys match `/^_[a-z][a-z_]*$/`, exclude `_warnings` and number at most eight. An invalid declaration throws at construction, and an undeclared key or a value that is not a JSON scalar fails as `UNKNOWN` without echoing either. A stream's annotations come from its returned `c.ok()` and reach only its final record: the buffered value, the JSONL `done` record, the count, or lines after incremental chunks. Each chunk is still checked for declared keys. HTTP and MCP responses ignore annotations. Read annotations from JSON: TOON, Markdown and YAML write a root string as text, and that text can contain a line that looks like an annotation.
 
 ### Inferred types

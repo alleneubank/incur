@@ -134,11 +134,16 @@ export async function execute(command: any, options: execute.Options): Promise<e
     }
     const errorFn = errorResult
 
+    // A handler-owned preview runs the handler without entering write state.
+    const preview =
+      command.preview === 'handler' &&
+      (control.dryRun || command.previewWhen?.({ args, options: resolvedOptions }) === true)
+
     // Short-circuit when dry-run is requested: return the resolved context without executing.
     // This lets users validate inputs and see what would run without side effects.
     // `path` (not `name`) is the resolved command path (e.g. "deploy"), matching the
     // caller's expectation that `command` identifies the subcommand, not the CLI binary name.
-    if (control.dryRun) {
+    if (control.dryRun && !preview) {
       options.settle?.preview()
       result = {
         ok: true,
@@ -153,7 +158,8 @@ export async function execute(command: any, options: execute.Options): Promise<e
       return
     }
 
-    if (
+    if (preview) options.settle?.preview()
+    else if (
       options.settle &&
       (command.mutates || command.options?.shape.dryRun || remoteTools.has(command))
     )
@@ -180,6 +186,7 @@ export async function execute(command: any, options: execute.Options): Promise<e
       // `agent` for this is wrong: `agent` is also true for non-TTY CLI
       // invocations like tests, CI, and shell pipes.
       parseMode,
+      preview,
       request,
       var: varsMap,
       version,

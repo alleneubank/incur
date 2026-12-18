@@ -58,3 +58,27 @@ test('annotations are scalar records under underscore keys other than _warnings'
     },
   })
 })
+
+test('a handler-owned preview needs a mutating command and types its condition', () => {
+  const cli = Cli.create('tool')
+  cli.command('reply', {
+    mutates: true,
+    preview: 'handler',
+    args: z.object({ chat: z.coerce.number() }),
+    options: z.object({ explain: z.boolean().default(false) }),
+    previewWhen({ args, options }) {
+      expectTypeOf(args.chat).toEqualTypeOf<number>()
+      expectTypeOf(options.explain).toEqualTypeOf<boolean>()
+      return options.explain
+    },
+    run(c) {
+      expectTypeOf(c.preview).toEqualTypeOf<boolean>()
+      expectTypeOf(c.dryRun).toEqualTypeOf<boolean>()
+      return c.preview
+    },
+  })
+  // @ts-expect-error a preview needs mutates: true
+  cli.command('read', { preview: 'handler', run: () => 1 })
+  // @ts-expect-error a condition needs a handler-owned preview
+  cli.command('send', { mutates: true, previewWhen: () => true, run: () => 1 })
+})

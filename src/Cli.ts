@@ -320,6 +320,7 @@ export function create(
   const def = typeof nameOrDefinition === 'string' ? (definition ?? {}) : nameOrDefinition
   const version = def.version ?? Binary.version
   const rootDef = 'run' in def ? (def as CommandDefinition<any, any, any>) : undefined
+  if (rootDef) assertPreview(name, rootDef)
   const rootFetchSource =
     'fetch' in def && def.fetch !== undefined ? (def.fetch as FetchSource) : undefined
   const rootFetch = rootFetchSource === undefined ? undefined : resolveFetch(rootFetchSource)
@@ -451,6 +452,7 @@ export function create(
           } as InternalFetchGateway)
           return cli
         }
+        assertPreview(nameOrCli, def)
         assertNoGlobalOptionConflicts(nameOrCli, def, toGlobals.get(cli))
         commands.set(nameOrCli, def)
         if (def.aliases)
@@ -915,6 +917,8 @@ export declare namespace create {
           displayName: string
           /** Whether this is a dry-run invocation. */
           dryRun: boolean
+          /** Whether the handler runs to preview a write. */
+          preview: boolean
           /** Parsed environment variables. */
           env: InferOutput<env>
           /** Return an error result with optional CTAs. */
@@ -4262,6 +4266,7 @@ function mountFsCommand(
         existing.description ??= command.description
       } else throw fsCommandCollision(segments, source)
 
+      assertPreview(segments.join(' '), command)
       assertNoGlobalOptionConflicts(segments.join(' '), command, globals)
       for (const alias of command.aliases ?? []) {
         if (scope.has(alias)) throw fsCommandCollision([...segments.slice(0, -1), alias], source)
@@ -4391,6 +4396,19 @@ function resolveAlias(
 ): Exclude<CommandEntry, InternalAlias> {
   if (isAlias(entry)) return commands.get(entry.target)! as Exclude<CommandEntry, InternalAlias>
   return entry
+}
+
+/** @internal A handler-owned preview needs a mutating command, and its condition needs the preview. */
+function assertPreview(path: string, command: CommandDefinition<any, any, any>) {
+  const { mutates, preview, previewWhen } = command
+  if (preview !== undefined && preview !== 'handler')
+    throw new Error(`Command '${path}' sets preview to an unknown value. Use 'handler'.`)
+  if (preview === 'handler' && mutates !== true)
+    throw new Error(`Command '${path}' sets preview: 'handler' without mutates: true.`)
+  if (previewWhen !== undefined && preview !== 'handler')
+    throw new Error(`Command '${path}' sets previewWhen without preview: 'handler'.`)
+  if (previewWhen !== undefined && typeof previewWhen !== 'function')
+    throw new Error(`Command '${path}' sets previewWhen to a value that is not a function.`)
 }
 
 /** @internal Validates command options against CLI-level global options. */
@@ -4968,6 +4986,31 @@ type InferReturn<output extends z.ZodType | undefined> = output extends z.ZodTyp
 type InferVars<vars extends z.ZodObject<any> | undefined> =
   vars extends z.ZodObject<any> ? z.output<vars> : {}
 
+/** @internal A mutating command may run its own handler to preview the write. */
+type Preview<
+  args extends z.ZodObject<any> | undefined,
+  options extends z.ZodObject<any> | undefined,
+> =
+  | {
+      preview?: undefined
+      previewWhen?: undefined
+    }
+  | {
+      mutates: true
+      /**
+       * Run the handler for `--dry-run` instead of printing the resolved context. incur enters
+       * preview state, never write state, and the handler sees `c.preview === true`.
+       */
+      preview: 'handler'
+      /**
+       * Also preview when this returns `true`, without `--dry-run`. Called after parsing and before
+       * write state, with the parsed arguments and options.
+       */
+      previewWhen?:
+        | ((input: { args: InferOutput<args>; options: InferOutput<options> }) => boolean)
+        | undefined
+    }
+
 /** @internal Defines a command's schema, handler, and metadata. */
 export type CommandDefinition<
   args extends z.ZodObject<any> | undefined = undefined,
@@ -5069,6 +5112,11 @@ export type CommandDefinition<
     elicit: Mcp.Elicit
     /** Whether this is a dry-run invocation. */
     dryRun: boolean
+    /**
+     * Whether the handler runs to preview a write: under `--dry-run` or a true `previewWhen` with
+     * `preview: 'handler'`. incur never enters write state for it.
+     */
+    preview: boolean
     /** Parsed environment variables. */
     env: InferOutput<env>
     /** Return an error result with optional CTAs. */
@@ -5094,7 +5142,7 @@ export type CommandDefinition<
     | InferReturn<output>
     | Promise<InferReturn<output>>
     | AsyncGenerator<InferReturn<output>, unknown, unknown>
-}
+} & Preview<args, options>
 
 /** @internal Scans argv for deprecated flags and writes warnings to stderr. */
 function emitDeprecationWarnings(
