@@ -1,4 +1,4 @@
-import { Parser, z } from 'incur'
+import { Errors, Parser, z } from 'incur'
 
 describe('parse', () => {
   test('returns empty args and options when no schemas', () => {
@@ -367,6 +367,23 @@ describe('parse', () => {
     })
   })
 
+  test('an attached boolean value is true or false, and anything else is refused unechoed', () => {
+    const options = z.object({ dryRun: z.boolean().optional() })
+    expect(Parser.parse(['--dry-run=true'], { options }).options).toEqual({ dryRun: true })
+    expect(Parser.parse(['--dry-run=false'], { options }).options).toEqual({ dryRun: false })
+    for (const value of ['1', '0', 'yes', 'no', 'True', 'FALSE', '']) {
+      let error: unknown
+      try {
+        Parser.parse([`--dry-run=${value}`], { options })
+      } catch (thrown) {
+        error = thrown
+      }
+      expect(error).toBeInstanceOf(Errors.ParseError)
+      expect((error as Errors.ParseError).code).toBe('INVALID_ARGUMENT')
+      expect((error as Errors.ParseError).message).toBe('--dry-run takes true or false')
+    }
+  })
+
   test('applies default values for missing options', () => {
     const result = Parser.parse([], {
       options: z.object({ limit: z.number().default(30) }),
@@ -681,6 +698,16 @@ describe('parseGlobals', () => {
     const result = Parser.parseGlobals(['--rpc-url', 'http://example.com', 'deploy'], schema)
     expect(result.parsed).toEqual({ rpcUrl: 'http://example.com' })
     expect(result.rest).toEqual(['deploy'])
+  })
+
+  test('an attached boolean global other than true or false is refused', () => {
+    const schema = z.object({ dryRun: z.boolean().optional() })
+    expect(Parser.parseGlobals(['--dry-run=false', 'send'], schema).parsed).toEqual({
+      dryRun: false,
+    })
+    expect(() => Parser.parseGlobals(['--dry-run=yes', 'send'], schema)).toThrow(
+      '--dry-run takes true or false',
+    )
   })
 
   test('unknown flags pass through to rest', () => {

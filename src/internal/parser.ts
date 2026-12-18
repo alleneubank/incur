@@ -533,7 +533,10 @@ function coerce(value: unknown, name: string, schema: z.ZodObject<any>): unknown
     return Number(value)
   }
   if (typeName === 'ZodBoolean' && typeof value === 'string') {
-    return value === 'true'
+    if (value === 'true') return true
+    if (value === 'false') return false
+    // The value is not echoed: a mistyped flag can carry a credential.
+    throw new ParseError({ message: `--${toKebab(name)} takes true or false` })
   }
   return value
 }
