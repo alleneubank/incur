@@ -552,6 +552,7 @@ export function create(
     },
 
     async serve(argv = process.argv.slice(2), serveOptions: serve.Options = {}) {
+      const owner = delivery(serveOptions)
       if (await Binary.handleArgv(argv)) return
       if (pending.length > 0) {
         try {
@@ -566,21 +567,20 @@ export function create(
               : err instanceof Error
                 ? err.message
                 : String(err)
-          const stderrFn = serveOptions.stderr ?? ((s: string) => process.stderr.write(s))
-          const exit = serveOptions.exit ?? ((code: number) => process.exit(code))
           const { format: formatFlag, formatExplicit } = extractBuiltinFlags(argv)
           const format = formatExplicit ? formatFlag : 'toon'
           const output = Formatter.format({ code, message }, format, {
-            pretty: process.stdout.isTTY === true,
+            pretty: owner.tty,
           })
-          stderrFn(output.endsWith('\n') ? output : `${output}\n`)
-          exit(1)
+          owner.event({ type: 'stderr', text: output.endsWith('\n') ? output : `${output}\n` })
+          owner.event({ type: 'exit', code: 1 })
           return
         }
       }
       const globalsDesc = toGlobals.get(cli)
       return serveImpl(name, commands, argv, {
-        ...serveOptions,
+        env: serveOptions.env,
+        ...owner,
         load: (command) => (command === undefined ? loadAll() : lazy.get(command)?.()),
         aliases: def.aliases,
         banner: def.banner,
@@ -986,23 +986,56 @@ function exitOnClosedStdout(error: NodeJS.ErrnoException) {
   process.exit(0)
 }
 
+type DeliveryEvent =
+  | { type: 'stdout' | 'stderr' | 'notice'; text: string }
+  | { type: 'exit'; code: number }
+
+function delivery(options: serve.Options) {
+  const stdout = options.stdout ?? ((s: string) => process.stdout.write(s))
+  const stderr = options.stderr ?? ((s: string) => process.stderr.write(s))
+  const exit = options.exit ?? ((code: number) => process.exit(code))
+
+  return {
+    tty: process.stdout.isTTY === true,
+    startOutput() {
+      if (
+        options.stdout === undefined &&
+        !process.stdout.listeners('error').includes(exitOnClosedStdout)
+      )
+        process.stdout.on('error', exitOnClosedStdout)
+    },
+    event(event: DeliveryEvent) {
+      switch (event.type) {
+        case 'stdout':
+          stdout(event.text)
+          break
+        case 'stderr':
+          stderr(event.text)
+          break
+        case 'notice':
+          process.stderr.write(event.text)
+          break
+        case 'exit':
+          exit(event.code)
+          break
+      }
+    },
+  }
+}
+
 /** @internal Shared serve implementation for both router and leaf CLIs. */
 // biome-ignore lint/correctness/noUnusedVariables: _
 async function serveImpl(
   name: string,
   commands: Map<string, CommandEntry>,
   argv: string[],
-  options: serveImpl.Options = {},
+  options: serveImpl.Options,
 ) {
-  const stdout = options.stdout ?? ((s: string) => process.stdout.write(s))
-  const stderr = options.stderr ?? ((s: string) => process.stderr.write(s))
-  const exit = options.exit ?? ((code: number) => process.exit(code))
-  if (
-    options.stdout === undefined &&
-    !process.stdout.listeners('error').includes(exitOnClosedStdout)
-  )
-    process.stdout.on('error', exitOnClosedStdout)
-  const tty = process.stdout.isTTY === true
+  const { tty, event } = options
+  const stdout = (text: string) => event({ type: 'stdout', text })
+  const stderr = (text: string) => event({ type: 'stderr', text })
+  const exit = (code: number) => event({ type: 'exit', code })
+  options.startOutput()
   let human = tty
 
   // JSON is indented for a person reading a terminal and compact for agents and pipes,
@@ -2373,6 +2406,7 @@ async function serveImpl(
 
   if (human)
     emitDeprecationWarnings(
+      (text) => event({ type: 'notice', text }),
       commandRest,
       command.options,
       command.alias as Record<string, string> | undefined,
@@ -3328,94 +3362,95 @@ function resolveCommand(
 
 /** @internal Options for serveImpl, extending public serve.Options with internal metadata. */
 declare namespace serveImpl {
-  type Options = serve.Options & {
-    /** MCP resources, resource templates, and prompts registered on the CLI. */
-    features?: Mcp.Features | undefined
-    /** Loads one deferred command group by name, or every group when omitted. */
-    load?: ((command?: string) => Promise<void> | undefined) | undefined
-    /** Alternative binary names for this CLI. */
-    aliases?: string[] | undefined
-    config?:
-      | {
-          flag?: string | undefined
-          files?: string[] | undefined
-          loader?:
-            | ((
-                path: string | undefined,
-              ) =>
-                | Record<string, unknown>
-                | undefined
-                | Promise<Record<string, unknown> | undefined>)
-            | undefined
-        }
-      | undefined
-    description?: string | undefined
-    /** CLI-level env schema. Parsed before middleware runs. */
-    envSchema?: z.ZodObject<any> | undefined
-    /** CLI-level default output format. */
-    format?: Formatter.Format | undefined
-    /** Global options schema and alias map. */
-    globals?: GlobalsDescriptor | undefined
-    /** Middleware handlers registered on the root CLI. */
-    middlewares?: MiddlewareHandler[] | undefined
-    /** CLI-level default output policy. */
-    outputPolicy?: OutputPolicy | undefined
-    /** Trusted npm package for generated commands. */
-    package?: string | undefined
-    mcp?:
-      | false
-      | {
-          agents?: string[] | undefined
-          cache?: Mcp.CacheHint | undefined
-          command?: string | undefined
-          instructions?: string | undefined
-          name?: string | undefined
-          stateless?: boolean | undefined
-          title?: string | undefined
-          tools?: Mcp.ToolFilter | undefined
-        }
-      | undefined
-    /** Banner config, called before root help. */
-    banner?:
-      | (() => string | undefined | Promise<string | undefined>)
-      | {
-          render: () => string | undefined | Promise<string | undefined>
-          mode?: 'all' | 'human' | 'agent' | undefined
-        }
-      | undefined
-    /** Root command handler, invoked when no subcommand matches. */
-    rootCommand?: CommandDefinition<any, any, any> | undefined
-    /** Root fetch handler, invoked when no subcommand matches and no rootCommand is set. */
-    rootFetch?: FetchHandler | undefined
-    /** Sanitize callback for agent output. */
-    sanitize?:
-      | ((
-          output: unknown,
-          context: { command: string; agent: boolean },
-        ) => Promise<{
-          output: unknown
-          blocked: boolean
-          warnings?: string[] | undefined
-        }>)
-      | undefined
-    sync?:
-      | false
-      | {
-          body?: string | undefined
-          command?: string | undefined
-          contextRules?: string[] | undefined
-          cwd?: string | undefined
-          depth?: number | undefined
-          include?: string[] | undefined
-          skills?: Array<{ name: string; content: string }> | undefined
-          suggestions?: string[] | undefined
-        }
-      | undefined
-    update?: false | create.UpdateOptions | undefined
-    /** Zod schema for middleware variables. */
-    vars?: z.ZodObject<any> | undefined
-    version?: string | undefined
-  }
+  type Options = Pick<serve.Options, 'env'> &
+    ReturnType<typeof delivery> & {
+      /** MCP resources, resource templates, and prompts registered on the CLI. */
+      features?: Mcp.Features | undefined
+      /** Loads one deferred command group by name, or every group when omitted. */
+      load?: ((command?: string) => Promise<void> | undefined) | undefined
+      /** Alternative binary names for this CLI. */
+      aliases?: string[] | undefined
+      config?:
+        | {
+            flag?: string | undefined
+            files?: string[] | undefined
+            loader?:
+              | ((
+                  path: string | undefined,
+                ) =>
+                  | Record<string, unknown>
+                  | undefined
+                  | Promise<Record<string, unknown> | undefined>)
+              | undefined
+          }
+        | undefined
+      description?: string | undefined
+      /** CLI-level env schema. Parsed before middleware runs. */
+      envSchema?: z.ZodObject<any> | undefined
+      /** CLI-level default output format. */
+      format?: Formatter.Format | undefined
+      /** Global options schema and alias map. */
+      globals?: GlobalsDescriptor | undefined
+      /** Middleware handlers registered on the root CLI. */
+      middlewares?: MiddlewareHandler[] | undefined
+      /** CLI-level default output policy. */
+      outputPolicy?: OutputPolicy | undefined
+      /** Trusted npm package for generated commands. */
+      package?: string | undefined
+      mcp?:
+        | false
+        | {
+            agents?: string[] | undefined
+            cache?: Mcp.CacheHint | undefined
+            command?: string | undefined
+            instructions?: string | undefined
+            name?: string | undefined
+            stateless?: boolean | undefined
+            title?: string | undefined
+            tools?: Mcp.ToolFilter | undefined
+          }
+        | undefined
+      /** Banner config, called before root help. */
+      banner?:
+        | (() => string | undefined | Promise<string | undefined>)
+        | {
+            render: () => string | undefined | Promise<string | undefined>
+            mode?: 'all' | 'human' | 'agent' | undefined
+          }
+        | undefined
+      /** Root command handler, invoked when no subcommand matches. */
+      rootCommand?: CommandDefinition<any, any, any> | undefined
+      /** Root fetch handler, invoked when no subcommand matches and no rootCommand is set. */
+      rootFetch?: FetchHandler | undefined
+      /** Sanitize callback for agent output. */
+      sanitize?:
+        | ((
+            output: unknown,
+            context: { command: string; agent: boolean },
+          ) => Promise<{
+            output: unknown
+            blocked: boolean
+            warnings?: string[] | undefined
+          }>)
+        | undefined
+      sync?:
+        | false
+        | {
+            body?: string | undefined
+            command?: string | undefined
+            contextRules?: string[] | undefined
+            cwd?: string | undefined
+            depth?: number | undefined
+            include?: string[] | undefined
+            skills?: Array<{ name: string; content: string }> | undefined
+            suggestions?: string[] | undefined
+          }
+        | undefined
+      update?: false | create.UpdateOptions | undefined
+      /** Zod schema for middleware variables. */
+      vars?: z.ZodObject<any> | undefined
+      version?: string | undefined
+    }
 }
 
 /** @internal Extracts built-in flags from argv. */
@@ -4908,6 +4943,7 @@ export type CommandDefinition<
 
 /** @internal Scans argv for deprecated flags and writes warnings to stderr. */
 function emitDeprecationWarnings(
+  notice: (text: string) => void,
   argv: string[],
   optionsSchema: z.ZodObject<any> | undefined,
   alias?: Record<string, string> | undefined,
@@ -4930,11 +4966,11 @@ function emitDeprecationWarnings(
       const stripped = token.split('=')[0]!.slice(2)
       const raw =
         !deprecatedFlags.has(stripped) && stripped.startsWith('no-') ? stripped.slice(3) : stripped
-      if (deprecatedFlags.has(raw)) process.stderr.write(`Warning: --${raw} is deprecated\n`)
+      if (deprecatedFlags.has(raw)) notice(`Warning: --${raw} is deprecated\n`)
     } else if (token.startsWith('-') && token.length >= 2) {
       for (const ch of token.slice(1))
         if (deprecatedShorts.has(ch))
-          process.stderr.write(`Warning: --${deprecatedShorts.get(ch)} is deprecated\n`)
+          notice(`Warning: --${deprecatedShorts.get(ch)} is deprecated\n`)
     }
   }
 }

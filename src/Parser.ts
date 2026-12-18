@@ -28,7 +28,84 @@ export function parse<
   const args extends z.ZodObject<any> | undefined = undefined,
   const options extends z.ZodObject<any> | undefined = undefined,
 >(argv: string[], options: parse.Options<args, options> = {}): parse.ReturnType<args, options> {
-  const { args: argsSchema, options: optionsSchema, alias, defaults } = options
+  const { args: argsSchema, options: optionsSchema, defaults } = options
+  const { positionals, rawArgvOptions, keys, variadic, optionNames } = collect(argv, options)
+  // Assign positionals to args schema keys in order; a final array key collects the rest
+  const rawArgs: Record<string, unknown> = {}
+  for (let j = 0; j < keys.length; j++) {
+    const key = keys[j]!
+    if (isArrayField(key, argsSchema)) {
+      if (j !== keys.length - 1)
+        throw new Error(`Variadic arg "${key}" must be the last key in the args schema`)
+      const rest = positionals.slice(j)
+      if (rest.length > 0) rawArgs[key] = rest
+    } else if (positionals[j] !== undefined) {
+      rawArgs[key] = positionals[j]!
+    }
+  }
+  if (!variadic && positionals.length > keys.length) {
+    // The value is not echoed: a misplaced positional can be a credential.
+    const takes =
+      keys.length === 0
+        ? 'none (pass values as --flags)'
+        : `${keys.length}: ${positionalUsage(keys)}`
+    throw new ParseError({
+      message: `Unexpected positional argument ${keys.length + 1}; this command takes ${takes}`,
+    })
+  }
+
+  // Validate args through zod
+  const args = argsSchema ? zodParse(argsSchema, rawArgs) : {}
+
+  const rawDefaults = normalizeOptionDefaults(defaults, optionsSchema, optionNames)
+
+  // Coerce raw option values before zod validation
+  if (optionsSchema) {
+    for (const [name, value] of Object.entries(rawArgvOptions)) {
+      rawArgvOptions[name] = coerce(value, name, optionsSchema)
+    }
+  }
+
+  const mergedOptions = { ...rawDefaults, ...rawArgvOptions }
+
+  // Validate options through zod
+  const parsedOptions = optionsSchema ? zodParse(optionsSchema, mergedOptions) : {}
+
+  return { args, options: parsedOptions } as parse.ReturnType<args, options>
+}
+
+export declare namespace parse {
+  /** Options for parsing. */
+  type Options<
+    args extends z.ZodObject<any> | undefined = undefined,
+    options extends z.ZodObject<any> | undefined = undefined,
+  > = {
+    /** Zod schema for positional arguments. Keys define order. */
+    args?: args
+    /** Config-backed option defaults merged before argv parsing. */
+    defaults?: options extends z.ZodObject<any> ? Partial<z.input<options>> | undefined : undefined
+    /** Zod schema for named options/flags. */
+    options?: options
+    /** Map of option names to single-char aliases. */
+    alias?: Record<string, string> | undefined
+  }
+  /** Parsed result with args and options. */
+  type ReturnType<
+    args extends z.ZodObject<any> | undefined = undefined,
+    options extends z.ZodObject<any> | undefined = undefined,
+  > = {
+    /** Parsed positional arguments. */
+    args: args extends z.ZodObject<any> ? z.output<args> : {}
+    /** Parsed named options. */
+    options: options extends z.ZodObject<any> ? z.output<options> : {}
+  }
+}
+
+function collect(
+  argv: string[],
+  options: parse.Options<z.ZodObject<any> | undefined, z.ZodObject<any> | undefined>,
+) {
+  const { args: argsSchema, options: optionsSchema, alias } = options
 
   const optionNames = createOptionNames(optionsSchema, alias)
 
@@ -155,75 +232,7 @@ export function parse<
     positionals = positionals.filter((_, index) => !consumed.has(index))
   }
 
-  // Assign positionals to args schema keys in order; a final array key collects the rest
-  const rawArgs: Record<string, unknown> = {}
-  for (let j = 0; j < keys.length; j++) {
-    const key = keys[j]!
-    if (isArrayField(key, argsSchema)) {
-      if (j !== keys.length - 1)
-        throw new Error(`Variadic arg "${key}" must be the last key in the args schema`)
-      const rest = positionals.slice(j)
-      if (rest.length > 0) rawArgs[key] = rest
-    } else if (positionals[j] !== undefined) {
-      rawArgs[key] = positionals[j]!
-    }
-  }
-  if (!variadic && positionals.length > keys.length) {
-    // The value is not echoed: a misplaced positional can be a credential.
-    const takes =
-      keys.length === 0
-        ? 'none (pass values as --flags)'
-        : `${keys.length}: ${positionalUsage(keys)}`
-    throw new ParseError({
-      message: `Unexpected positional argument ${keys.length + 1}; this command takes ${takes}`,
-    })
-  }
-
-  // Validate args through zod
-  const args = argsSchema ? zodParse(argsSchema, rawArgs) : {}
-
-  const rawDefaults = normalizeOptionDefaults(defaults, optionsSchema, optionNames)
-
-  // Coerce raw option values before zod validation
-  if (optionsSchema) {
-    for (const [name, value] of Object.entries(rawArgvOptions)) {
-      rawArgvOptions[name] = coerce(value, name, optionsSchema)
-    }
-  }
-
-  const mergedOptions = { ...rawDefaults, ...rawArgvOptions }
-
-  // Validate options through zod
-  const parsedOptions = optionsSchema ? zodParse(optionsSchema, mergedOptions) : {}
-
-  return { args, options: parsedOptions } as parse.ReturnType<args, options>
-}
-
-export declare namespace parse {
-  /** Options for parsing. */
-  type Options<
-    args extends z.ZodObject<any> | undefined = undefined,
-    options extends z.ZodObject<any> | undefined = undefined,
-  > = {
-    /** Zod schema for positional arguments. Keys define order. */
-    args?: args
-    /** Config-backed option defaults merged before argv parsing. */
-    defaults?: options extends z.ZodObject<any> ? Partial<z.input<options>> | undefined : undefined
-    /** Zod schema for named options/flags. */
-    options?: options
-    /** Map of option names to single-char aliases. */
-    alias?: Record<string, string> | undefined
-  }
-  /** Parsed result with args and options. */
-  type ReturnType<
-    args extends z.ZodObject<any> | undefined = undefined,
-    options extends z.ZodObject<any> | undefined = undefined,
-  > = {
-    /** Parsed positional arguments. */
-    args: args extends z.ZodObject<any> ? z.output<args> : {}
-    /** Parsed named options. */
-    options: options extends z.ZodObject<any> ? z.output<options> : {}
-  }
+  return { positionals, rawArgvOptions, keys, variadic, optionNames }
 }
 
 type OptionNames = {
