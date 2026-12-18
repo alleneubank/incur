@@ -359,6 +359,36 @@ describe('format md', () => {
   })
 })
 
+describe('format with quoted multiline strings', () => {
+  const text = 'line\r\nnext: 1'
+  const options = { multiline: 'quoted' } as const
+
+  test('TOON quotes a lone field and a root string', () => {
+    expect(Formatter.format({ result: text }, 'toon', options)).toBe('result: "line\\r\\nnext: 1"')
+    expect(Formatter.format(text, 'toon', options)).toBe('"line\\r\\nnext: 1"')
+    expect(Formatter.format('one line', 'toon', options)).toBe('one line')
+  })
+
+  test('YAML writes one double-quoted line', () => {
+    expect(Formatter.format({ result: text, long: 'a '.repeat(60) }, 'yaml', options)).toBe(
+      `result: "line\\r\\nnext: 1"\nlong: "${'a '.repeat(60)}"\n`,
+    )
+  })
+
+  test('Markdown quotes cells, sections and joined arrays', () => {
+    expect(Formatter.format({ result: text }, 'md', options)).toContain(
+      '| result | "line\\r\\nnext: 1" |',
+    )
+    expect(Formatter.format([{ text }], 'md', options)).toContain('| "line\\r\\nnext: 1" |')
+    expect(Formatter.format({ a: { b: [text, 'ok'] } }, 'md', options)).toBe(
+      '## a.b\n\n"line\\r\\nnext: 1",ok',
+    )
+    expect(Formatter.format({ a: text, b: { c: 1 } }, 'md', options)).toContain(
+      '## a\n\n"line\\r\\nnext: 1"',
+    )
+  })
+})
+
 describe('format jsonl', () => {
   test('single object outputs one JSON line', () => {
     const result = Formatter.format({ message: 'hello' }, 'jsonl')

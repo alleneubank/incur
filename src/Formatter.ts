@@ -27,13 +27,21 @@ export function format(value: unknown, fmt: Format = 'toon', options: format.Opt
   }
   // Render the same data as the JSON formats (e.g. `undefined` keys dropped, bigints as strings).
   const data = isScalar(value) ? value : Json.normalize(value)
-  if (fmt === 'yaml') return Yaml.loadSync().stringify(data)
-  if (fmt === 'md') return formatMarkdown(data)
+  const quoted = options.multiline === 'quoted'
+  const text = quoted ? quote : String
+  if (fmt === 'yaml')
+    return Yaml.loadSync().stringify(data, quoted ? { blockQuote: false, lineWidth: 0 } : undefined)
+  if (fmt === 'md') return formatMarkdown(data, [], text)
   // toon (default)
-  if (isScalar(data)) return String(data)
-  const block = multilineStringField(data)
+  if (isScalar(data)) return text(data)
+  const block = quoted ? undefined : multilineStringField(data)
   if (block !== undefined) return block
   return encode(data as Record<string, unknown>)
+}
+
+/** Writes a string that contains a line break as a JSON string literal, and anything else as text. */
+function quote(value: unknown): string {
+  return typeof value === 'string' && /[\r\n]/.test(value) ? Json.stringify(value) : String(value)
 }
 
 export declare namespace format {
@@ -45,6 +53,13 @@ export declare namespace format {
      * @default true
      */
     pretty?: boolean | undefined
+    /**
+     * How `toon`, `yaml` and `md` write a string that contains a line break. `'raw'` may print it
+     * as text that starts lines of its own. `'quoted'` writes it as one escaped, quoted literal,
+     * so string data never starts an output line.
+     * @default 'raw'
+     */
+    multiline?: 'raw' | 'quoted' | undefined
   }
 }
 
@@ -87,24 +102,27 @@ function table(headers: string[], rows: string[][]): string {
   return `${headerRow}\n${sep}\n${body.join('\n')}`
 }
 
+/** How Markdown writes a scalar. */
+type Text = (value: unknown) => string
+
 /** Renders a key-value table from a flat object. */
-function kvTable(obj: Record<string, unknown>): string {
+function kvTable(obj: Record<string, unknown>, text: Text): string {
   const entries = Object.entries(obj)
   return table(
     ['Key', 'Value'],
-    entries.map(([k, v]) => [k, String(v)]),
+    entries.map(([k, v]) => [k, text(v)]),
   )
 }
 
 /** Renders a columnar table from an array of objects. Nested cells render as compact JSON. */
-function columnarTable(items: Record<string, unknown>[]): string {
+function columnarTable(items: Record<string, unknown>[], text: Text): string {
   const keys = [...new Set(items.flatMap(Object.keys))]
   return table(
     keys,
     items.map((item) =>
       keys.map((k) => {
         const value = item[k]
-        if (isScalar(value)) return String(value ?? '')
+        if (isScalar(value)) return text(value ?? '')
         // Escape pipes so the JSON stays inside its cell.
         return Json.stringify(value).replaceAll('|', '\\|')
       }),
@@ -113,31 +131,33 @@ function columnarTable(items: Record<string, unknown>[]): string {
 }
 
 /** Renders an array that is not a table: scalars joined by commas, or compact JSON when it nests values. */
-function arrayText(value: unknown[]): string {
-  return value.every(isScalar) ? String(value) : Json.stringify(value)
+function arrayText(value: unknown[], text: Text): string {
+  if (!value.every(isScalar)) return Json.stringify(value)
+  return String(value.map((item) => (typeof item === 'string' ? text(item) : item)))
 }
 
 /** Formats a value as Markdown, recursing into nested objects. */
-function formatMarkdown(value: unknown, path: string[] = []): string {
+function formatMarkdown(value: unknown, path: string[], text: Text): string {
   if (isScalar(value)) {
-    if (path.length === 0) return String(value)
-    return `## ${path.join('.')}\n\n${String(value)}`
+    if (path.length === 0) return text(value)
+    return `## ${path.join('.')}\n\n${text(value)}`
   }
 
   if (Array.isArray(value)) {
     if (isArrayOfObjects(value)) {
-      const table = columnarTable(value)
+      const table = columnarTable(value, text)
       if (path.length === 0) return table
       return `## ${path.join('.')}\n\n${table}`
     }
-    return formatMarkdown(arrayText(value), path)
+    // The joined text is already written, so it is not quoted again.
+    return formatMarkdown(arrayText(value, text), path, String)
   }
 
   const obj = value as Record<string, unknown>
   const entries = Object.entries(obj)
 
   // Single flat object at root — no headings needed
-  if (path.length === 0 && isFlat(obj)) return kvTable(obj)
+  if (path.length === 0 && isFlat(obj)) return kvTable(obj, text)
 
   // Check if we need headings (mixed types or nested at root)
   const needsHeadings =
@@ -146,17 +166,17 @@ function formatMarkdown(value: unknown, path: string[] = []): string {
   if (needsHeadings) {
     const sections = entries.map(([key, val]) => {
       const childPath = [...path, key]
-      if (isScalar(val)) return `## ${childPath.join('.')}\n\n${String(val)}`
-      if (isArrayOfObjects(val)) return `## ${childPath.join('.')}\n\n${columnarTable(val)}`
+      if (isScalar(val)) return `## ${childPath.join('.')}\n\n${text(val)}`
+      if (isArrayOfObjects(val)) return `## ${childPath.join('.')}\n\n${columnarTable(val, text)}`
       if (typeof val === 'object' && val !== null && !Array.isArray(val)) {
         const nested = val as Record<string, unknown>
-        if (isFlat(nested)) return `## ${childPath.join('.')}\n\n${kvTable(nested)}`
-        return formatMarkdown(nested, childPath)
+        if (isFlat(nested)) return `## ${childPath.join('.')}\n\n${kvTable(nested, text)}`
+        return formatMarkdown(nested, childPath, text)
       }
-      return `## ${childPath.join('.')}\n\n${arrayText(val as unknown[])}`
+      return `## ${childPath.join('.')}\n\n${arrayText(val as unknown[], text)}`
     })
     return sections.join('\n\n')
   }
 
-  return kvTable(obj)
+  return kvTable(obj, text)
 }

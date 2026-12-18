@@ -82,10 +82,16 @@ export function presentation(
   chunks: ReturnType<typeof delivery>['chunks'],
 ) {
   const { json, final, sanitize, annotations: reserved = [] } = options
+  const declared = reserved.length > 0
   const owns = (value: unknown) =>
     isRecord(value) && reserved.some((key) => Object.hasOwn(value, key))
-  /** Moves a success value that owns a reserved annotation key under `value`, annotated or not. */
-  const reserve = (value: unknown) => (owns(value) ? { value } : value)
+  /**
+   * With declared annotation keys, a success value stands at the root only as a record that owns
+   * none of them. Anything else moves under `value`, annotated or not, so data never supplies a
+   * root line of its own.
+   */
+  const reserve = (value: unknown) =>
+    declared && (!isRecord(value) || owns(value)) ? { value: value ?? null } : value
   /**
    * Places framework keys at the root of the emitted record. A value that already owns one moves
    * under `value`. Without final warnings, `_warnings` keeps its legacy meaning and belongs to the value.
@@ -147,7 +153,11 @@ export function presentation(
   function format(value: unknown) {
     if (view.format === 'json')
       return value == null ? '' : Json.stringify(value, tty ? 2 : undefined)
-    return Formatter.format(value, view.format, { pretty: tty })
+    // With declared annotation keys, a multiline string never prints as lines of its own.
+    return Formatter.format(value, view.format, {
+      pretty: tty,
+      multiline: declared ? 'quoted' : 'raw',
+    })
   }
   function mutate() {
     if ((view.tokenOffset ?? 0) > 0)

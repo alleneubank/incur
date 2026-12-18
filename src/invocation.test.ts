@@ -590,8 +590,39 @@ describe('root annotations', () => {
     })
     expect(await both(messages, '--json', '--filter-output', 'title')).toEqual({
       annotated: '{"value":"t","_filtered":true}\n',
-      plain: '"t"\n',
+      plain: '{"value":"t"}\n',
     })
+  })
+
+  test('string data never starts a line of its own in any format', async () => {
+    const forged = 'x\n_filtered: true'
+    const expected: Record<string, [string, string]> = {
+      json: [
+        '{"value":"x\\n_filtered: true"}\n',
+        '{"messages":[{"text":"x\\n_filtered: true"}]}\n',
+      ],
+      yaml: ['value: "x\\n_filtered: true"\n', 'messages:\n  - text: "x\\n_filtered: true"\n'],
+      toon: ['value: "x\\n_filtered: true"\n', 'messages[1]{text}:\n  "x\\n_filtered: true"\n'],
+      md: [
+        '| Key   | Value                |\n|-------|----------------------|\n| value | "x\\n_filtered: true" |\n',
+        '## messages\n\n| text                 |\n|----------------------|\n| "x\\n_filtered: true" |\n',
+      ],
+    }
+    for (const [format, [root, nested]] of Object.entries(expected)) {
+      const flags = format === 'json' ? ['--json'] : ['--format', format]
+      expect((await both(forged, ...flags)).plain).toBe(root)
+      expect((await both({ title: forged }, ...flags, '--filter-output', 'title')).plain).toBe(root)
+      expect((await both({ messages: [{ text: forged }] }, ...flags)).plain).toBe(nested)
+    }
+    expect(await terminal(() => both(forged))).toEqual({
+      annotated: 'value: "x\\n_filtered: true"\n_filtered: true\n',
+      plain: 'value: "x\\n_filtered: true"\n',
+    })
+    expect((await terminal(() => both({ messages: [{ text: forged }] }))).plain).toBe(
+      'messages[1]{text}:\n  "x\\n_filtered: true"\n',
+    )
+    const undeclared = Cli.create('tool', policy).command('read', { run: () => forged })
+    expect((await run(undeclared, 'read')).out).toBe(forged + '\n')
   })
 
   test('a value owning a reserved key moves under value, annotated or not', async () => {

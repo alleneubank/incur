@@ -815,8 +815,9 @@ export declare namespace create {
      *
      * On the CLI, every final success record carries a handler's annotations at its root, after
      * projection, `--fields`, token windows and `--token-count`, beside the data and before
-     * `_warnings`. A success value that owns a reserved key moves under `value`, annotated or not,
-     * so a value never supplies an annotation. HTTP and MCP responses do not carry annotations.
+     * `_warnings`. A success value that is not a record, or that owns a reserved key, moves under
+     * `value`, annotated or not, and text formats quote multiline strings, so data never supplies
+     * an annotation line. HTTP and MCP responses do not carry annotations.
      */
     annotations?: `_${string}`[] | undefined
     /** Map of option names to single-char aliases. */
