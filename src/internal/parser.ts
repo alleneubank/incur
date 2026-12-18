@@ -37,7 +37,12 @@ export function bind<
   const options extends z.ZodObject<any> | undefined,
 >(argv: string[], options: parse.Options<args, options>, append?: (values: string[]) => void) {
   const { args: argsSchema, options: optionsSchema, defaults } = options
-  const { positionals, rawArgvOptions, keys, variadic, optionNames } = collect(argv, options)
+  // Literal operands (`append`) make a spaced `true`/`false` an operand, never a flag value
+  const { positionals, rawArgvOptions, keys, variadic, optionNames } = collect(
+    argv,
+    options,
+    append === undefined ? 'value' : 'operand',
+  )
   append?.(positionals)
   // Assign positionals to args schema keys in order; a final array key collects the rest
   const rawArgs: Record<string, unknown> = {}
@@ -113,6 +118,7 @@ export declare namespace parse {
 function collect(
   argv: string[],
   options: parse.Options<z.ZodObject<any> | undefined, z.ZodObject<any> | undefined>,
+  spacedBoolean: 'value' | 'operand',
 ) {
   const { args: argsSchema, options: optionsSchema, alias } = options
 
@@ -133,6 +139,7 @@ function collect(
 
   function setBooleanCandidate(name: string, flagIndex: number) {
     setBoolean(name, flagIndex, true)
+    if (spacedBoolean === 'operand') return false
     const next = argv[flagIndex + 1]
     if (next !== 'true' && next !== 'false') return false
     candidates.push({ index: positionals.length, name, value: next === 'true', flagIndex })

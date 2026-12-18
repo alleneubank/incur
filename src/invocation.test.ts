@@ -506,6 +506,48 @@ test('a built-in value never consumes a short flag before literal operands', asy
   expect(writes).toEqual([])
 })
 
+test('under literal operands a spaced true or false after a boolean flag is an operand', async () => {
+  const runs: unknown[] = []
+  const cli = Cli.create('tool', policy)
+    .command('toggle', {
+      options: z.object({ hidden: z.boolean().optional() }),
+      run(c) {
+        runs.push(['toggle', c.options])
+      },
+    })
+    .command('purge', {
+      args: z.object({ chat: z.string() }),
+      options: z.object({ revoke: z.boolean().optional() }),
+      run(c) {
+        runs.push(['purge', c.args, c.options])
+      },
+    })
+  for (const argv of [
+    ['toggle', '--hidden', 'false'],
+    ['toggle', '--hidden', 'true'],
+    ['purge', '--revoke', 'false', '42'],
+    ['purge', '--revoke', 'true', '--', '42'],
+  ]) {
+    const result = await run(cli, ...argv)
+    expect(JSON.parse(result.err)).toMatchObject({ code: 'INVALID_ARGUMENT' })
+    expect(result.exits).toEqual([1])
+  }
+  expect(runs).toEqual([])
+  for (const argv of [
+    ['toggle', '--hidden=false'],
+    ['toggle', '--no-hidden'],
+    ['purge', '--revoke=false', '42'],
+    ['purge', '--revoke', '--', '42'],
+  ])
+    expect((await run(cli, ...argv)).exits).toEqual([])
+  expect(runs).toEqual([
+    ['toggle', { hidden: false }],
+    ['toggle', { hidden: false }],
+    ['purge', { chat: '42' }, { revoke: false }],
+    ['purge', { chat: '42' }, { revoke: true }],
+  ])
+})
+
 test('literal operands alone report routing errors in the selected format', async () => {
   const cli = Cli.create('tool', { operands: 'literal' }).command('reply', { run: () => 1 })
   const piped = await run(cli, '--json', '--', 'reply', '42')
